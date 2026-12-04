@@ -200,6 +200,8 @@ describe("/goal in useChat", () => {
       mode: "thread",
       changes: [],
     });
+    // On the thread's latest checkpoint, not the SDK's cached history head.
+    expect(options).toHaveProperty("checkpoint", null);
   });
 
   it("sends no goal request to a backend without goals", async () => {
