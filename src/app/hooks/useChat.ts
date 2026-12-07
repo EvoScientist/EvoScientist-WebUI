@@ -1473,9 +1473,10 @@ export function useChat({
           // A new thread is created with this metadata, so it is in the
           // folder's list from the first message.
           metadata: key ? { workspace_dir: key } : undefined,
-          // On the thread's latest checkpoint. Naming none would send the
-          // SDK's cached history head, which Stop leaves before the stopped
-          // turn, and the run would fork the thread there and drop that turn.
+          // On the thread's latest checkpoint. Naming none would send the SDK's
+          // cached history head, which is stale after any write this hook didn't
+          // stream (Stop, a file-pane save, another client's run): the run would
+          // fork the thread there and drop those writes.
           checkpoint: null,
           streamSubgraphs: true,
           streamMode: ["updates"],
