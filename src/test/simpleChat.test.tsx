@@ -257,7 +257,9 @@ describe("simple chat scenario", () => {
   // With `fetchStateHistory` on, a submit that names no checkpoint is sent on
   // the SDK's cached history head, which Stop leaves at the end of the last
   // completed turn: the send would fork the thread and drop the stopped turn.
-  it("sends on the thread's latest checkpoint, also after Stop", () => {
+  // The mock adds no checkpoint itself, so these pin that every submit passes
+  // `checkpoint: null` (sdkLatestCheckpoint.test.tsx pins what the SDK does).
+  it("sends with checkpoint: null, also after Stop", () => {
     const { result } = renderChat({ connected: true });
     act(() => {
       result.current.sendMessage("apply the edits");
@@ -277,7 +279,7 @@ describe("simple chat scenario", () => {
     }
   });
 
-  it("resumes on the thread's latest checkpoint", () => {
+  it("resumes with checkpoint: null", () => {
     const { result } = renderChat({ connected: true });
     act(() => {
       result.current.resumeInterrupt({ decisions: [{ type: "approve" }] });

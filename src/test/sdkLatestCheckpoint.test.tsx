@@ -32,6 +32,8 @@ function fakeClient() {
     created_at: "2026-12-04T00:00:00Z",
   };
   const client = {
+    // SDK-internal key `useStream` reads to cache its client; without it the
+    // hook fails at render, before any checkpoint is sent.
     "~configHash": "fake",
     threads: {
       getHistory: vi.fn(async () => [structuredClone(head)]),
@@ -86,5 +88,15 @@ describe("SDK useStream checkpoint on submit", () => {
     });
     expect(streamed).toHaveLength(1);
     expect(streamed[0].checkpoint).toBeUndefined();
+  });
+
+  it("moves the view to the main line for checkpoint: null", async () => {
+    const { hook } = await renderWithHistory();
+    act(() => hook.result.current.setBranch("other"));
+    expect(hook.result.current.branch).toBe("other");
+    await act(async () => {
+      await hook.result.current.submit({ messages: [] }, { checkpoint: null });
+    });
+    expect(hook.result.current.branch).toBe("");
   });
 });
