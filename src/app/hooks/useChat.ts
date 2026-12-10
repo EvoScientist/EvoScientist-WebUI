@@ -1473,6 +1473,12 @@ export function useChat({
           // A new thread is created with this metadata, so it is in the
           // folder's list from the first message.
           metadata: key ? { workspace_dir: key } : undefined,
+          // On the thread's latest checkpoint. Naming none would send the SDK's
+          // cached history head, read when the thread opens and re-read only
+          // when a run it streamed ends normally: it is stale after Stop, a
+          // failed run, a file-pane save or another client's run, and the run
+          // would fork the thread there and drop what they wrote.
+          checkpoint: null,
           streamSubgraphs: true,
           streamMode: ["updates"],
           streamResumable: true,
@@ -1542,6 +1548,8 @@ export function useChat({
         {
           config: buildRunConfig("thread"),
           metadata: key ? { workspace_dir: key } : undefined,
+          // On the latest checkpoint, as in sendMessage.
+          checkpoint: null,
           streamSubgraphs: true,
           streamMode: ["updates"],
           streamResumable: true,
@@ -1585,6 +1593,8 @@ export function useChat({
       streamRef.current.submit(null, {
         command: { resume: value },
         config: buildRunConfig(lastRunModeRef.current ?? "thread"),
+        // On the latest checkpoint, as in sendMessage.
+        checkpoint: null,
         streamSubgraphs: true,
         streamMode: ["updates"],
         streamResumable: true,

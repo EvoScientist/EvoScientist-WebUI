@@ -4,6 +4,7 @@ import {
   bindActionRequestsToToolCalls,
   buildToolApprovalResume,
   interruptIdOf,
+  keyedResume,
 } from "@/lib/hitl";
 
 describe("buildToolApprovalResume", () => {
@@ -17,6 +18,20 @@ describe("buildToolApprovalResume", () => {
     expect(
       buildToolApprovalResume(undefined, { decisions: [{ type: "approve" }] })
     ).toEqual({ decisions: [{ type: "approve" }] });
+  });
+});
+
+describe("keyedResume", () => {
+  it("keys any answer by interrupt id when present", () => {
+    expect(keyedResume("q1", { status: "answered", answers: ["yes"] })).toEqual(
+      { q1: { status: "answered", answers: ["yes"] } }
+    );
+  });
+
+  it("falls back to the flat answer without an id", () => {
+    expect(keyedResume(undefined, { status: "cancelled" })).toEqual({
+      status: "cancelled",
+    });
   });
 });
 

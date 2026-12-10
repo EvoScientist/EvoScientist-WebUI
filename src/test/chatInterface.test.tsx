@@ -414,6 +414,54 @@ describe("ChatInterface composition", () => {
     expect(screen.queryAllByTestId("stub-ActionGroup")).toHaveLength(0);
   });
 
+  const askUserForm = () =>
+    getLastProps<{
+      onSubmit: (answers: string[]) => void;
+      onCancel: () => void;
+    }>("AskUserInterrupt");
+  const resumeSent = () =>
+    (
+      stream.getSubmitCalls()[0]?.options as {
+        command?: { resume?: unknown };
+      }
+    )?.command?.resume;
+  const ASK_ID = "0123456789abcdef0123456789abcdef";
+
+  it("keys an ask_user answer by its interrupt id", () => {
+    renderChatInterface();
+    act(() => {
+      stream.setMessages([humanTurn("hi")]);
+      stream.setInterrupt({ ...askUserInterrupt("which one?"), id: ASK_ID });
+    });
+    act(() => askUserForm()?.onSubmit(["the first"]));
+    expect(resumeSent()).toEqual({
+      [ASK_ID]: { status: "answered", answers: ["the first"] },
+    });
+  });
+
+  it("keys an ask_user cancel by its interrupt id", () => {
+    renderChatInterface();
+    act(() => {
+      stream.setMessages([humanTurn("hi")]);
+      stream.setInterrupt({ ...askUserInterrupt("which one?"), id: ASK_ID });
+    });
+    act(() => askUserForm()?.onCancel());
+    expect(resumeSent()).toEqual({ [ASK_ID]: { status: "cancelled" } });
+  });
+
+  it("sends an ask_user answer flat when the interrupt has no id", () => {
+    renderChatInterface();
+    act(() => {
+      stream.setMessages([humanTurn("hi")]);
+      stream.setInterrupt(askUserInterrupt("which one?"));
+    });
+    act(() => askUserForm()?.onSubmit(["the first"]));
+    expect(resumeSent()).toEqual({
+      status: "answered",
+      answers: ["the first"],
+    });
+  });
+
   it("keeps an ask_user form on the page, disabled, while the projects are read again", () => {
     renderChatInterface({
       projects: {

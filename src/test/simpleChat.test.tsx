@@ -254,6 +254,41 @@ describe("simple chat scenario", () => {
     expect(result.current.isLoading).toBe(false);
   });
 
+  // With `fetchStateHistory` on, a submit that names no checkpoint is sent on
+  // the SDK's cached history head, which Stop leaves at the end of the last
+  // completed turn: the send would fork the thread and drop the stopped turn.
+  // The mock adds no checkpoint itself, so these pin that every submit passes
+  // `checkpoint: null` (sdkLatestCheckpoint.test.tsx pins what the SDK does).
+  it("sends with checkpoint: null, also after Stop", () => {
+    const { result } = renderChat({ connected: true });
+    act(() => {
+      result.current.sendMessage("apply the edits");
+      stream.setLoading(true);
+    });
+    act(() => {
+      result.current.abortRun();
+      stream.setLoading(false);
+    });
+    act(() => {
+      result.current.sendMessage("hello");
+    });
+    const calls = stream.getSubmitCalls();
+    expect(calls).toHaveLength(2);
+    for (const call of calls) {
+      expect(call.options).toHaveProperty("checkpoint", null);
+    }
+  });
+
+  it("resumes with checkpoint: null", () => {
+    const { result } = renderChat({ connected: true });
+    act(() => {
+      result.current.resumeInterrupt({ decisions: [{ type: "approve" }] });
+    });
+    const calls = stream.getSubmitCalls();
+    expect(calls).toHaveLength(1);
+    expect(calls[0].options).toHaveProperty("checkpoint", null);
+  });
+
   it("abortRun clears a model-retry toast that is still up", () => {
     const { result } = renderChat({ connected: true });
     act(() => {
