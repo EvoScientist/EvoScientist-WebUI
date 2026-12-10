@@ -17,12 +17,19 @@ export interface HITLResponse {
   decisions: Decision[];
 }
 
+export function keyedResume(
+  interruptId: string | undefined,
+  value: unknown
+): unknown {
+  if (interruptId) return { [interruptId]: value };
+  return value;
+}
+
 export function buildToolApprovalResume(
   interruptId: string | undefined,
   response: HITLResponse
 ): unknown {
-  if (interruptId) return { [interruptId]: response };
-  return response;
+  return keyedResume(interruptId, response);
 }
 
 export function interruptIdOf(interrupt: unknown): string | undefined {

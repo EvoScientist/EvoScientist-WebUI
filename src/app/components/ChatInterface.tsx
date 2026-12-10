@@ -52,6 +52,7 @@ import {
   approvalSurface,
   buildToolApprovalResume,
   interruptIdOf,
+  keyedResume,
 } from "@/lib/hitl";
 import { InterruptApprovalFallback } from "@/app/components/InterruptApprovalFallback";
 import {
@@ -2186,6 +2187,8 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       canResumeNow: canRunNow,
     });
 
+    const interruptId = useMemo(() => interruptIdOf(interrupt), [interrupt]);
+
     // ask_user: the agent is asking the user structured questions.
     const askUserQuestions = useMemo<AskUserQuestion[] | null>(() => {
       const value = interrupt?.value as
@@ -2199,14 +2202,16 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
 
     const handleAskUserSubmit = useCallback(
       (answers: string[]) => {
-        resumeInterrupt({ status: "answered", answers });
+        resumeInterrupt(
+          keyedResume(interruptId, { status: "answered", answers })
+        );
       },
-      [resumeInterrupt]
+      [resumeInterrupt, interruptId]
     );
 
     const handleAskUserCancel = useCallback(() => {
-      resumeInterrupt({ status: "cancelled" });
-    }, [resumeInterrupt]);
+      resumeInterrupt(keyedResume(interruptId, { status: "cancelled" }));
+    }, [resumeInterrupt, interruptId]);
 
     // Ordered list of pending tool-approval requests from the interrupt. We hand
     // ChatMessage the ORDER (not a name-keyed map) so two calls to the same tool
@@ -2219,8 +2224,6 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
         interrupt?.value && (interrupt.value as any)["action_requests"];
       return Array.isArray(raw) ? (raw as ActionRequest[]) : [];
     }, [interrupt]);
-
-    const interruptId = useMemo(() => interruptIdOf(interrupt), [interrupt]);
 
     // True while the policy is being asked or the interrupt will resume on its
     // own — the cards stay collapsed instead of flashing open for a moment.
