@@ -73,6 +73,8 @@ import {
   getHttpStatus,
   folderRefusal,
   isMissingThreadOrAssistantError,
+  isStoppedRunError,
+  isUnbuiltModelError,
   missingThreadIdFromError,
 } from "@/lib/streamError";
 import { CHAT_GRAPH_ID, workspaceAssistantId } from "@/lib/workspaceAssistant";
@@ -236,6 +238,17 @@ export function latestTaskInterrupt(
     }
   }
   return undefined;
+}
+
+/** Make `useStream` forget `run`. With `reconnectOnMount` it joins the run it
+ *  remembers for a thread once each time the thread opens, at once or after
+ *  the first run that fails there, and it forgets one only when it ends well
+ *  or on this page's Stop. A newer run is left alone. */
+function forgetStreamedRun(run: { run_id: string; thread_id: string }): void {
+  const key = `lg:stream:${run.thread_id}`;
+  if (window.sessionStorage.getItem(key) === run.run_id) {
+    window.sessionStorage.removeItem(key);
+  }
 }
 
 /** What a run refused for its project's sake says. `back`: the message is
@@ -634,11 +647,22 @@ export function useChat({
       onHistoryRevalidate?.();
     },
     onError: (error, run) => {
+      const stopped = isStoppedRunError(error);
+      // Also for a chat that was left: it would join the run when opened
+      // again, and be told once more that it was stopped.
+      if (stopped && run) forgetStreamedRun(run);
       // A history fetch or run can reject after this hook instance was torn
       // down (the page remounts ChatProvider on thread switches and on New
       // Chat); the user has moved on, so nothing here applies any more.
       if (!mountedRef.current) return;
       onHistoryRevalidate?.();
+      if (stopped) {
+        // Another client's stop (this page's own ends the stream first): the
+        // run is over, as in `onFinish`, and nothing went wrong.
+        lastSubmittedHumanIdRef.current = null;
+        unsentGoalRef.current = null;
+        return;
+      }
       if (isMissingThreadOrAssistantError(error) && !threadId) {
         // With no thread in the URL, a "Thread with ID … not found" can only
         // be a late history-fetch rejection for a thread we already left
@@ -736,10 +760,18 @@ export function useChat({
         run?.run_id && modelHintRef.current.threadGraph === CHAT_GRAPH_ID
           ? pinnedModelHint(modelHintRef.current)
           : null;
-      toast.error(
-        formatStreamError(error),
-        hint ? { description: hint } : undefined
-      );
+      const text = formatStreamError(error);
+      const options = {
+        // The SDK can join a failed run again and report the same error once
+        // more: the same id makes that one toast. Sonner keeps what such a
+        // toast had, so no hint is said outright.
+        ...(run?.run_id
+          ? { id: `${run.run_id}: ${text}`, description: hint ?? undefined }
+          : {}),
+        // Long enough to read what to do about it.
+        ...(isUnbuiltModelError(error) ? { duration: 15_000 } : {}),
+      };
+      toast.error(text, Object.keys(options).length > 0 ? options : undefined);
     },
     // The backend made the run, so a goal request was not refused.
     onCreated: () => {

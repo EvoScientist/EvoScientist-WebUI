@@ -420,13 +420,32 @@ describe("thread model pin", () => {
     expect(toast.error).toHaveBeenCalledWith(
       expect.stringContaining("p-1 API key missing"),
       {
+        id: expect.stringContaining(RUN.run_id),
         description:
           "This chat runs on m-2 (p-1). /model reset moves it to m-0 (p-0).",
       }
     );
   });
 
-  it("adds nothing to a run error on a thread on the default", async () => {
+  it("gives time to read what to do about a model the server can't build", () => {
+    renderChat({ defaultModel: M0, projects: ready() });
+    const fix = "save the setting in config.yaml and restart the server";
+
+    act(() => {
+      runError(
+        Object.assign(new Error(`${"why ".repeat(90)}: ${fix}`), {
+          name: "ModelResolutionError",
+        })
+      );
+    });
+
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining(fix), {
+      id: expect.stringContaining(RUN.run_id),
+      duration: 15_000,
+    });
+  });
+
+  it("gives no hint on a run error on a thread on the default", async () => {
     openThread({
       graph_id: "EvoScientist",
       workspace_dir: KEY,
@@ -439,10 +458,13 @@ describe("thread model pin", () => {
       runError(new Error("provider quota exceeded"));
     });
 
-    expect(toast.error).toHaveBeenCalledWith(
-      expect.stringContaining("quota"),
-      undefined
-    );
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("quota"), {
+      id: expect.stringContaining(RUN.run_id),
+    });
+    // Said outright: sonner keeps what a toast with the same id had, even a
+    // closed one, such as the hint from before a /model reset.
+    const options = vi.mocked(toast.error).mock.lastCall?.[1];
+    expect(Object.keys(options ?? {})).toContain("description");
   });
 
   it("adds nothing to an error no run raised, such as a history read", async () => {
@@ -464,7 +486,7 @@ describe("thread model pin", () => {
     );
   });
 
-  it("adds nothing to a run error on a scheduled task's thread", async () => {
+  it("gives no hint on a run error on a scheduled task's thread", async () => {
     openThread({
       graph_id: "scheduler",
       workspace_dir: KEY,
@@ -478,9 +500,8 @@ describe("thread model pin", () => {
       runError(new Error("provider quota exceeded"));
     });
 
-    expect(toast.error).toHaveBeenCalledWith(
-      expect.stringContaining("quota"),
-      undefined
-    );
+    expect(toast.error).toHaveBeenCalledWith(expect.stringContaining("quota"), {
+      id: expect.stringContaining(RUN.run_id),
+    });
   });
 });

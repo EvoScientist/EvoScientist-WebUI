@@ -26,6 +26,7 @@ import {
   assistantIsMissing,
   isMissingThreadOrAssistantError,
   isRunFolderMismatchError,
+  isStoppedRunError,
 } from "@/lib/streamError";
 import { cn } from "@/lib/utils";
 import { extractStringFromMessageContent } from "@/app/utils/utils";
@@ -234,7 +235,9 @@ export function AgentsPanel({ onReportToMainChat }: AgentsPanelProps) {
           typeof (err as { status?: unknown }).status === "number");
       setChatError((e) => ({
         ...e,
-        [task.task_id]: isRunFolderMismatchError(err)
+        [task.task_id]: isStoppedRunError(err)
+          ? "This follow-up was stopped before the agent replied."
+          : isRunFolderMismatchError(err)
           ? "The backend doesn't serve this agent's project."
           : assistantsGone
           ? "This agent's project is no longer served: it was removed, or its folder is missing."
