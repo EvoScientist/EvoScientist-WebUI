@@ -5,6 +5,7 @@ import type { ClientConfig, Cron } from "@langchain/langgraph-sdk";
 import { Client } from "@langchain/langgraph-sdk";
 import { getConfig } from "@/lib/config";
 import { browserTimeZone } from "@/lib/cronUtils";
+import { TASK_ID_KEY } from "@/lib/scheduledRuns";
 import { patchClientStreamModes } from "@/lib/streamMode";
 import { getHttpStatus, isRunFolderMismatchError } from "@/lib/streamError";
 import {
@@ -241,6 +242,7 @@ export async function runScheduledTaskNow(
   if (!client) throw new Error("No EvoScientist deployment configured.");
   const metadata = {
     run_kind: SCHEDULED_RUN_KIND,
+    [TASK_ID_KEY]: task.cron_id,
     cron_id: task.cron_id,
     trigger: "manual",
     name: task.name,

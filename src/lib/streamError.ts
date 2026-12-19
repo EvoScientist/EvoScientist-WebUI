@@ -1,7 +1,21 @@
 import type { Client } from "@langchain/langgraph-sdk";
 
+/** The core's error for a run whose model its server can't build, usually for
+ *  a key saved since the server started. */
+export function isUnbuiltModelError(error: unknown): boolean {
+  return (
+    (error as { name?: unknown } | null | undefined)?.name ===
+    "ModelResolutionError"
+  );
+}
+
 export function formatStreamError(error: unknown): string {
-  const cap = (s: string) => (s.length > 300 ? s.slice(0, 297) + "..." : s);
+  // Its cause can be a long dump, and what to do about it (restart the
+  // server) comes after it: cut the middle and keep both ends.
+  const cap = isUnbuiltModelError(error)
+    ? (s: string) =>
+        s.length > 800 ? `${s.slice(0, 397)}...${s.slice(-400)}` : s
+    : (s: string) => (s.length > 300 ? s.slice(0, 297) + "..." : s);
   if (typeof error === "string" && error.trim()) return cap(error.trim());
   if (error && typeof error === "object") {
     const e = error as {
@@ -96,6 +110,25 @@ export function isMissingThreadOrAssistantError(error: unknown): boolean {
     message.includes("thread or assistant not found") ||
     (message.includes("thread with id") && message.includes("not found")) ||
     (message.includes("assistant with id") && message.includes("not found"))
+  );
+}
+
+/** Whether a run ended because another client stopped it, not by failing:
+ *  from langgraph-api 0.18 the stream of a run stopped while it works ends
+ *  with this error (before, the stream just ended). `useStream` gets the class as the error's name,
+ *  `runs.wait` a plain error whose message starts with it. `UserRollback` is
+ *  not one: the core can't roll a run back, so its server leaves that run
+ *  running and the thread busy. */
+export function isStoppedRunError(error: unknown): boolean {
+  const { name, message } = (error ?? {}) as {
+    name?: unknown;
+    message?: unknown;
+  };
+  return (
+    name === "UserInterrupt" ||
+    (name === "Error" &&
+      typeof message === "string" &&
+      message.startsWith("UserInterrupt:"))
   );
 }
 

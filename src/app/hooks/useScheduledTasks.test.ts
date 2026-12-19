@@ -169,12 +169,21 @@ describe("scheduled tasks run in their project", () => {
 
     const thread = calls.find((c) => c.path === "/threads");
     const run = calls.find((c) => c.path === "/threads/t-1/runs");
+    // The server drops the metadata's `cron_id`, and langgraph-api 0.18 the
+    // one in `configurable` too, so the task's id also goes under a key of our
+    // own (see `runMatchesTask`).
     expect(thread?.body?.metadata).toMatchObject({
       workspace_dir: "/home/you/projA",
+      scheduled_task_id: "cron-1",
     });
     expect(run?.body).toMatchObject({
       assistant_id: target.assistantId,
-      metadata: { workspace_dir: "/home/you/projA" },
+      metadata: {
+        workspace_dir: "/home/you/projA",
+        scheduled_task_id: "cron-1",
+      },
+      // What servers before 0.18 keep.
+      config: { configurable: { cron_id: "cron-1" } },
     });
   });
 });

@@ -47,15 +47,24 @@ export function canStillProduceSteps(status: ScheduledRunStatus): boolean {
   return status !== "success" && status !== "error" && status !== "timeout";
 }
 
+/** The run and thread metadata key "Run now" keeps the task's id under. The
+ *  server drops a `cron_id` sent in the metadata and, from langgraph-api 0.18,
+ *  in `configurable` too: it stamps that one itself, on the runs the schedule
+ *  fires. */
+export const TASK_ID_KEY = "scheduled_task_id";
+
 export function runMatchesTask(
   run: unknown,
   threadMetadata: unknown,
   task: { cron_id: string; prompt: string }
 ): boolean {
   const threadMeta = asRecord(threadMetadata);
-  if (threadMeta.cron_id === task.cron_id) return true;
   const runObj = asRecord(run);
   const runMeta = asRecord(runObj.metadata);
+  const ownId = runMeta[TASK_ID_KEY];
+  if (typeof ownId === "string") return ownId === task.cron_id;
+  // Scheduled runs, and manual ones made before the key above.
+  if (threadMeta.cron_id === task.cron_id) return true;
   if (runMeta.cron_id === task.cron_id) return true;
   const configurable = asRecord(
     asRecord(asRecord(runObj.kwargs).config).configurable

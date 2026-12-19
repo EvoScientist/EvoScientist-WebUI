@@ -96,6 +96,36 @@ describe("Agents panel follow-up", () => {
     );
   });
 
+  // As the SDK's runs.wait throws the error a run ended with.
+  it.each([
+    [
+      "stopped",
+      "UserInterrupt: interrupt requested via POST /runs/cancel",
+      "This follow-up was stopped before the agent replied.",
+    ],
+    [
+      "failed",
+      "ValueError: boom",
+      "The agent hit an error processing this follow-up.",
+    ],
+  ])(
+    "says when a follow-up was %s and keeps its text",
+    async (_, thrown, said) => {
+      renderPanel({ graph_id: "expert-container-async", workspace_dir: KEY });
+      client.runs.wait.mockRejectedValue(new Error(thrown));
+      const input = (await screen.findByRole("textbox", {
+        name: "Message this agent",
+      })) as HTMLInputElement;
+      await waitFor(() => expect(input.disabled).toBe(false));
+
+      fireEvent.change(input, { target: { value: "one more" } });
+      fireEvent.click(screen.getByRole("button", { name: "Send" }));
+
+      expect(await screen.findByText(said)).toBeTruthy();
+      expect(input.value).toBe("one more");
+    }
+  );
+
   it("offers no follow-up on a task thread that records no project", async () => {
     renderPanel({ graph_id: "writing-agent" });
 
