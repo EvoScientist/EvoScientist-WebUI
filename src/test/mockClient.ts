@@ -10,6 +10,7 @@ import type { Message } from "@langchain/langgraph-sdk";
 export interface MockThreadState {
   /** The run that wrote it; none after an update by hand. */
   metadata?: { run_id?: string };
+  created_at?: string;
   next?: unknown[];
   tasks?: Array<{ interrupts?: unknown[]; error?: unknown; result?: unknown }>;
   values?: { messages?: Message[]; [key: string]: unknown };

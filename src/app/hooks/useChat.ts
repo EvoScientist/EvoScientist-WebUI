@@ -1292,6 +1292,7 @@ export function useChat({
             signal: poll.signal,
           }) as Promise<{
             metadata?: { run_id?: string };
+            created_at?: string;
             tasks?: Array<{ interrupts?: unknown[] }>;
             next?: unknown[];
             values?: { messages?: Message[] } & Record<string, unknown>;
@@ -1379,9 +1380,8 @@ export function useChat({
         const last: ListedRun | undefined =
           running ??
           runs.reduce((a, b) => (b.updated_at > a.updated_at ? b : a), runs[0]);
-        const writer = runs.find(
-          ({ run_id }) => run_id === state.metadata?.run_id
-        );
+        const writerId = state.metadata?.run_id ?? "";
+        const writer = runs.find(({ run_id }) => run_id === writerId);
         if (last !== writer && !works && last?.run_id !== ended) {
           // The last run may have replaced the state since it was read.
           ended = last?.run_id;
@@ -1389,20 +1389,23 @@ export function useChat({
         }
         // What waits is up to the run that wrote the state, and to those that
         // answered it since. A message's run writes a state first of all: one
-        // that hasn't was cancelled in the queue, or failed to start.
-        const turn = runs.filter((r) =>
-          writer && writer !== last
-            ? r === writer ||
-              (!r.kwargs?.input && r.updated_at > writer.updated_at)
-            : r === last
-        );
+        // that hasn't was cancelled in the queue, or failed to start. A writer
+        // that isn't listed was a terminal's turn, or a run that the server lost
+        // when it was killed: how that ended can't be told.
+        const since = writer?.updated_at ?? state.created_at ?? "";
+        const turn = [
+          writer ?? { run_id: writerId, status: "unknown" },
+          ...runs.filter(
+            (r) => writer !== last && !r.kwargs?.input && r.updated_at > since
+          ),
+        ];
         const statuses = new Set(turn.map(({ status }) => status));
         if (last && !queued) {
           const streamed = streamedRunsRef.current;
           if (streamed[0] === null) streamed[0] = last.run_id;
           // Once this page streamed none of those, what waits is no longer ours
           // to hide. A run at work may not have replaced the state yet.
-          const replaced = !running || (writer ? writer === running : !waiting);
+          const replaced = !running || writer === running;
           if (replaced && !turn.some((r) => streamed.includes(r.run_id))) {
             userAbortedRef.current = false;
             // What only the stream still lists was answered or dropped.

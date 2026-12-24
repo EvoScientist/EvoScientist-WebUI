@@ -72,7 +72,7 @@ function fakeClient(
       checkpoint_map: null,
     },
     parent_checkpoint: null,
-    metadata: {},
+    metadata: waiting ? { run_id: waiting.run.run_id } : {},
     created_at: "2026-12-20T00:00:00Z",
   };
   async function* play(signal?: AbortSignal) {
