@@ -2238,6 +2238,13 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
           approvalPolicy.decisions,
           autoApprove
         ) !== null);
+    // Deciding by hand while the server or the deployment is still being asked
+    // would race the decision that is about to be made.
+    const approvalsWait =
+      isLoading ||
+      !canSend ||
+      approvalPolicy.checking ||
+      (approvalAutoResolves && !pauseConfirmed);
 
     const resumeToolApproval = useCallback(
       (value: any): boolean =>
@@ -2707,7 +2714,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                         defaultCollapsed={collapseAgentActions}
                         isAtBottom={isAtBottom}
                         lastMessageId={lastMessageId}
-                        isLoading={isLoading || !canSend}
+                        isLoading={approvalsWait}
                         actionRequests={
                           interruptsShown ? inlineActionRequests : []
                         }
@@ -2746,7 +2753,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                       <ChatMessage
                         message={data.message}
                         toolCalls={data.toolCalls}
-                        isLoading={isLoading || !canSend}
+                        isLoading={approvalsWait}
                         isStreaming={isLoading && isLastMessage && isAssistant}
                         actionRequests={
                           isLastMessage && interruptsShown
@@ -2784,14 +2791,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                     requestedBy={subAgentRequester}
                     interruptKey={interruptId}
                     onResume={resumeToolApproval}
-                    // Deciding by hand while the deployment is still being
-                    // asked would race the decision it is about to return.
-                    isLoading={
-                      isLoading ||
-                      approvalPolicy.checking ||
-                      (approvalAutoResolves && !pauseConfirmed) ||
-                      !canSend
-                    }
+                    isLoading={approvalsWait}
                   />
                 )}
                 {askUserQuestions && interruptsShown && (

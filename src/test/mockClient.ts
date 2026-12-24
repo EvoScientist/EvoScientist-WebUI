@@ -8,6 +8,8 @@ import { vi } from "vitest";
 import type { Message } from "@langchain/langgraph-sdk";
 
 export interface MockThreadState {
+  /** The run that wrote it; none after an update by hand. */
+  metadata?: { run_id?: string };
   next?: unknown[];
   tasks?: Array<{ interrupts?: unknown[]; error?: unknown; result?: unknown }>;
   values?: { messages?: Message[]; [key: string]: unknown };
@@ -24,6 +26,8 @@ export interface MockRun {
   run_id: string;
   status: string;
   updated_at?: string;
+  /** What it was sent; null when it answers an approval. */
+  kwargs?: { input: unknown };
 }
 
 export class MockClient {
@@ -48,15 +52,21 @@ export class MockClient {
     get: vi.fn(async (id: string): Promise<MockThreadRecord> => {
       return this.records.get(id) ?? {};
     }),
-    getState: vi.fn(async (id: string): Promise<MockThreadState> => {
-      return (
-        this.states.get(id) ?? {
-          next: [],
-          tasks: [],
-          values: { messages: [] },
-        }
-      );
-    }),
+    getState: vi.fn(
+      async (
+        id: string,
+        _checkpoint?: undefined,
+        _options?: { signal?: AbortSignal }
+      ): Promise<MockThreadState> => {
+        return (
+          this.states.get(id) ?? {
+            next: [],
+            tasks: [],
+            values: { messages: [] },
+          }
+        );
+      }
+    ),
     updateState: vi.fn(
       async (_id: string, _options: { signal?: AbortSignal }) => {}
     ),

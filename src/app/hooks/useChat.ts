@@ -193,6 +193,9 @@ export function interruptValueKey(i: unknown): string | null {
 // "busy" is a run in flight; anything unlisted is a state we do not know.
 const SETTLED_THREAD_STATUSES = new Set(["idle", "interrupted", "error"]);
 
+/** A run as the server lists it: the SDK's type leaves out what it was sent. */
+type ListedRun = Run & { kwargs?: { input?: unknown } };
+
 function hasActionableInterrupt(i: unknown): boolean {
   if (!i || typeof i !== "object") return false;
   const value = (i as { value?: unknown }).value;
@@ -406,6 +409,9 @@ export function useChat({
   // latest is null while the server hasn't named it; the follow-up poll then
   // takes the thread's.
   const streamedRunsRef = useRef<(string | null)[]>([]);
+  // Those up to the last Stop, noted when the next run is sent. If that one
+  // never starts, what they left waiting is still there.
+  const stoppedRunsRef = useRef<(string | null)[]>([]);
 
   const [dynamicWorkflows, setDynamicWorkflows] = useState<WorkflowMap>({});
   const workflowThreadIdRef = useRef(threadId);
@@ -918,14 +924,21 @@ export function useChat({
     () => isReady() && runStateRef.current.canSend,
     [isReady]
   );
-  // Every run on the open thread starts here, once canRunNow() said yes:
-  // it records the project the run is sent in (and makes it the last used),
+  // Every run on the open thread starts here, once canRunNow() said yes: a Stop
+  // before it is over with, as is the poll that followed the last run up. It
+  // records the project the run is sent in (and makes it the last used),
   // and a thread with no folder joins that project (the run binds it; its
   // metadata gets the folder so it shows in the project's list). Returns the
   // project's key. Reads only refs and stable setters, so one instance
   // serves every render.
   const startRun = useCallback((): string | null => {
+    if (userAbortedRef.current) {
+      stoppedRunsRef.current = [...streamedRunsRef.current];
+    }
     streamedRunsRef.current.unshift(null);
+    userAbortedRef.current = false;
+    setRunStopped(false);
+    pollRef.current?.abort();
     const run = runStateRef.current;
     const key =
       run.binding.kind === "open" || run.binding.kind === "unbound"
@@ -1047,7 +1060,7 @@ export function useChat({
   const [resolvedInterruptKey, setResolvedInterruptKey] = useState<
     string | null
   >(null);
-  // Content key of the interrupt the server says the latest run PAUSED on;
+  // Content key of the interrupt the server says the latest turn PAUSED on;
   // false when it doesn't say so, null while that is open. An approval stays
   // pending after its run was stopped too, so none is answered for the user
   // until this confirms that it still waits.
@@ -1065,7 +1078,7 @@ export function useChat({
   // and when the poll finds that another client's run has the thread: its
   // approvals are not ours to hide.
   const userAbortedRef = useRef(false);
-  // Whether the latest run was stopped: with that button, or by another client
+  // Whether the latest turn was stopped: with that button, or by another client
   // as the poll below finds out. While set, the exposed `interrupt` is forced
   // to `undefined` so NO approval surfaces - not the one on screen, not the
   // next one the stopped run pauses on, whether it arrives via the live
@@ -1261,6 +1274,8 @@ export function useChat({
     let listed = !!fetchedInterrupt;
     let tries = 1;
     let waits = 0;
+    // The run known to have ended before the state is read.
+    let ended: string | undefined;
     const MAX_TRIES = 15;
     const askAgain = (works = false) => {
       // A run at work is followed to its end, asked ever more rarely.
@@ -1272,7 +1287,11 @@ export function useChat({
       try {
         const goalRead = ++goalReadRef.current;
         const [state, threadRecord] = await Promise.all([
-          client.threads.getState(threadId) as Promise<{
+          // Without a signal, the SDK may answer with a read made earlier.
+          client.threads.getState(threadId, undefined, {
+            signal: poll.signal,
+          }) as Promise<{
+            metadata?: { run_id?: string };
             tasks?: Array<{ interrupts?: unknown[] }>;
             next?: unknown[];
             values?: { messages?: Message[] } & Record<string, unknown>;
@@ -1292,7 +1311,11 @@ export function useChat({
         const stillPending = Array.isArray(state.next) && state.next.length > 0;
         const safePending = normalizePendingInterrupt(pending);
         const waiting = hasActionableInterrupt(safePending);
+        // Listed, though perhaps on a task that was cancelled.
+        const paused = !!state.tasks?.some((task) => task.interrupts?.length);
         if (waiting) {
+          // Whatever was found out before was about another one, or none.
+          if (!listed) setPausedInterruptKey(null);
           listed = true;
           // Something is waiting on the user, unless its run was stopped:
           // either way this poll says nothing about the calls being dead.
@@ -1345,41 +1368,62 @@ export function useChat({
         // The thread's newest runs, when an answer hangs on them. Read after the
         // state, not with it: an older run could otherwise vouch for the
         // approval of one started in between.
-        const runs =
-          waiting || liveInterruptKey || userAbortedRef.current
+        const runs: ListedRun[] =
+          paused || liveInterruptKey || userAbortedRef.current
             ? await client.runs.list(threadId)
             : [];
         if (poll.signal.aborted) return;
-        // The run that has the thread, or had it last. Not simply the newest:
-        // one cancelled in the queue ended before the run ahead of it.
-        const run: Run | undefined =
-          runs.find(({ status }) => status === "running") ??
-          runs.reduce((a, b) => (b.updated_at > a.updated_at ? b : a), runs[0]);
         const queued = runs.some(({ status }) => status === "pending");
-        const works = queued || run?.status === "running";
-        if (run && !queued) {
+        const running = runs.find(({ status }) => status === "running");
+        const works = queued || !!running;
+        const last: ListedRun | undefined =
+          running ??
+          runs.reduce((a, b) => (b.updated_at > a.updated_at ? b : a), runs[0]);
+        const writer = runs.find(
+          ({ run_id }) => run_id === state.metadata?.run_id
+        );
+        if (last !== writer && !works && last?.run_id !== ended) {
+          // The last run may have replaced the state since it was read.
+          ended = last?.run_id;
+          return attempt();
+        }
+        // What waits is up to the run that wrote the state, and to those that
+        // answered it since. A message's run writes a state first of all: one
+        // that hasn't was cancelled in the queue, or failed to start.
+        const turn = runs.filter((r) =>
+          writer && writer !== last
+            ? r === writer ||
+              (!r.kwargs?.input && r.updated_at > writer.updated_at)
+            : r === last
+        );
+        const statuses = new Set(turn.map(({ status }) => status));
+        if (last && !queued) {
           const streamed = streamedRunsRef.current;
-          if (streamed[0] === null) streamed[0] = run.run_id;
-          // Once a run this page didn't stream has the thread, what waits is
-          // no longer ours to hide, except that until that one has ended the
-          // server can still list what waited before it.
-          if (!streamed.includes(run.run_id) && !(waiting && works)) {
+          if (streamed[0] === null) streamed[0] = last.run_id;
+          // Once this page streamed none of those, what waits is no longer ours
+          // to hide. A run at work may not have replaced the state yet.
+          const replaced = !running || (writer ? writer === running : !waiting);
+          if (replaced && !turn.some((r) => streamed.includes(r.run_id))) {
             userAbortedRef.current = false;
             // What only the stream still lists was answered or dropped.
             if (!waiting) setResolvedInterruptKey(liveInterruptKey);
           }
         }
-        setRunStopped(userAbortedRef.current || run?.status === "interrupted");
+        const stoppedHere =
+          userAbortedRef.current ||
+          turn.some(({ run_id }) => stoppedRunsRef.current.includes(run_id));
+        setRunStopped(
+          stoppedHere ||
+            (statuses.has("interrupted") && !statuses.has("running"))
+        );
         setPausedInterruptKey(
           works
             ? null
-            : run?.status === "success" && interruptValueKey(safePending)
+            : statuses.size === 1 &&
+                statuses.has("success") &&
+                interruptValueKey(safePending)
         );
-        if (works || (stillPending && !waiting)) {
-          // Keep the bounded follow-up when `next` remains: a run started in
-          // another tab can become busy or reach a new approval during this window.
-          askAgain(works);
-        } else if (waiting && userAbortedRef.current) {
+        if (paused && stoppedHere && !works) {
           // End the pause on the server too, as the terminal's stop does, so
           // that no page opened later takes the approval for one that waits.
           await client.threads.updateState(threadId, {
@@ -1387,6 +1431,10 @@ export function useChat({
             asNode: "__end__",
             signal: poll.signal,
           });
+        } else if (works || (stillPending && !waiting)) {
+          // Keep the bounded follow-up when `next` remains: a run started in
+          // another tab can become busy or reach a new approval during this window.
+          askAgain(works);
         }
       } catch {
         if (poll.signal.aborted) return;
@@ -1511,14 +1559,11 @@ export function useChat({
       setFetchedInterrupt(undefined);
       setFetchedMessages(null);
       setFetchedThreadId(null);
-      // Nothing that waited before this turn still does, though the stream
-      // lists it until the new run reports.
+      // The stream lists what waited before this turn until the new run
+      // reports.
       setResolvedInterruptKey(
         interruptValueKey(coerceInterrupt(streamRef.current.interrupt))
       );
-      userAbortedRef.current = false;
-      setRunStopped(false);
-      pollRef.current?.abort();
       retryTracker.reset();
       const newMessage: Message = { id: uuidv4(), type: "human", content };
       lastSubmittedHumanIdRef.current = newMessage.id ?? null;
@@ -1599,9 +1644,6 @@ export function useChat({
       setResolvedInterruptKey(
         interruptValueKey(coerceInterrupt(streamRef.current.interrupt))
       );
-      userAbortedRef.current = false;
-      setRunStopped(false);
-      pollRef.current?.abort();
       retryTracker.reset();
       lastSubmittedHumanIdRef.current = null;
       unsentGoalRef.current = text?.trim() || null;
@@ -1645,9 +1687,6 @@ export function useChat({
       setFetchedMessages(null);
       setFetchedThreadId(null);
       setResolvedInterruptKey(null);
-      userAbortedRef.current = false;
-      setRunStopped(false);
-      pollRef.current?.abort();
       retryTracker.reset();
       lastSubmittedHumanIdRef.current = null;
       unsentGoalRef.current = null;

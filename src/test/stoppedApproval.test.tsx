@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 //
 // An approval outlives the run that raised it: the server lists it as pending
-// after a stop too. The thread's latest run tells the two apart: it ended with
-// `success` when it paused on the approval and `interrupted` when it was
-// stopped. These tests drive useChat's settled poll against a thread that has
-// an approval pending.
+// after a stop too. That run, and any that has answered it since, tell the two
+// apart: each ended with `success` when it paused and with `interrupted` when
+// it was stopped. These tests drive useChat's settled poll against a thread
+// that has an approval pending.
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
 import { act, waitFor } from "@testing-library/react";
@@ -73,19 +73,25 @@ describe("a pending approval", () => {
   let stream: MockStreamStore;
   let client: MockClient;
 
-  type ServedRun = { run_id?: string; status: string; updated_at?: string };
+  type ServedRun = Omit<MockRun, "run_id"> & { run_id?: string };
 
   /** When a run was last updated: created, cancelled or ended. */
   const at = (second: number) => `2026-12-24T10:00:0${second}.000000+00:00`;
 
+  const message = { kwargs: { input: { messages: [] } } };
+  const answer = { kwargs: { input: null } };
+
   /** The server: `pending` approvals (none: a cut-off turn) and the run, with
-   *  those `before` it. */
+   *  those `before` it. `writer` is the run that wrote this state, null for a
+   *  terminal's turn, which has none. */
   const serve = (
     run: ServedRun | null,
     pending: unknown[] = [approval()],
-    before: MockRun[] = [{ run_id: "run-0", status: "success" }]
+    before: MockRun[] = [{ run_id: "run-0", status: "success" }],
+    writer: string | null = run?.run_id ?? "run-1"
   ) => {
     client.setThreadState("t-1", {
+      metadata: writer ? { run_id: writer } : {},
       next: ["tools"],
       tasks: [{ interrupts: pending }],
       values: { messages },
@@ -128,6 +134,7 @@ describe("a pending approval", () => {
     await waitFor(() => expect(result.current.interrupt).toEqual(approval()));
     expect(result.current.pauseConfirmed).toBe(true);
     expect(result.current.runSettled).toBe(false);
+    expect(client.threads.getState).toHaveBeenCalledTimes(1);
   });
 
   it("is shown with its messages before its run is known", async () => {
@@ -296,20 +303,239 @@ describe("a pending approval", () => {
     expect(chat.result.current.interrupt).toBeUndefined();
   });
 
-  it("is confirmed though messages queued behind its run were stopped, once none is left", async () => {
-    vi.useFakeTimers();
-    const paused = { run_id: "run-1", status: "success", updated_at: at(2) };
-    const stopped = { status: "interrupted", updated_at: at(1) };
-    const last = { run_id: "run-3", ...stopped };
-    serve(last, [approval()], [{ run_id: "run-2", status: "pending" }, paused]);
-    const { result } = renderChat({ connected: true });
-    await advance(0);
-    expect(result.current.pauseConfirmed).toBeNull();
+  it.each([
+    ["", "run-1"],
+    [", and the server doesn't say which that was", null],
+  ])(
+    "is confirmed though messages queued behind its run were stopped, once none is left%s",
+    async (_unnamed, writer) => {
+      vi.useFakeTimers();
+      const paused = { run_id: "run-1", status: "success", updated_at: at(2) };
+      const stopped = { status: "interrupted", updated_at: at(1) };
+      const last = { run_id: "run-3", ...stopped };
+      const queued = { run_id: "run-2", status: "pending" };
+      serve(last, [approval()], [queued, paused], writer);
+      const { result } = renderChat({ connected: true });
+      await advance(0);
+      expect(result.current.pauseConfirmed).toBeNull();
 
-    serve(last, [approval()], [{ run_id: "run-2", ...stopped }, paused]);
+      serve(last, [approval()], [{ ...queued, ...stopped }, paused], writer);
+      await advance(1000);
+      expect(result.current.pauseConfirmed).toBe(true);
+      expect(result.current.interrupt).toBeDefined();
+    }
+  );
+
+  it.each([
+    [
+      "confirmed",
+      "success",
+      "a message behind it was stopped in the queue",
+      { status: "interrupted", ...message },
+    ],
+    [
+      "confirmed",
+      "success",
+      "a message after it failed to start",
+      { status: "error", ...message },
+    ],
+    [
+      "not confirmed yet",
+      "success",
+      "a message after it is starting",
+      { status: "running", ...message },
+    ],
+    [
+      "confirmed",
+      "success",
+      "an answer to an earlier one had been stopped, as was a message behind it",
+      { status: "interrupted", ...message },
+      { status: "interrupted", updated_at: at(0), ...answer },
+    ],
+    [
+      "confirmed",
+      "success",
+      "another was answered, and that run paused on it",
+      { status: "success", ...answer },
+    ],
+    [
+      "hidden",
+      "success",
+      "it was answered, and that run was stopped",
+      { status: "interrupted", ...answer },
+    ],
+    [
+      "hidden",
+      "success",
+      "one was stopped after it that may have answered it",
+      { status: "interrupted" },
+    ],
+    [
+      "hidden",
+      "interrupted",
+      "a message after it failed to start",
+      { status: "error", ...message },
+    ],
+    [
+      "hidden",
+      "interrupted",
+      "a message after it is starting",
+      { status: "running", ...message },
+    ],
+    // That run ends at once, and writes nothing.
+    [
+      "hidden",
+      "interrupted",
+      "one was answered after it that no longer waited",
+      { status: "success", ...answer },
+    ],
+    [
+      "left to the user",
+      "error",
+      "one was answered after it that no longer waited",
+      { status: "success", ...answer },
+    ],
+    [
+      "hidden",
+      "success",
+      "it was answered, that run was stopped, and one was answered that no longer waited",
+      { status: "success", ...answer },
+      { status: "interrupted", ...answer },
+    ],
+    [
+      "not confirmed yet",
+      "success",
+      "it was answered, that run was stopped, and one answering it again works",
+      { status: "running", ...answer },
+      { status: "interrupted", ...answer },
+    ],
+  ])(
+    "is %s when its run ended with %s and %s",
+    async (outcome, status, _then, run, between?) => {
+      const raiser = { run_id: "run-0", status, updated_at: at(1), ...message };
+      const before = between
+        ? [{ run_id: "run-0b", updated_at: at(2), ...between }, raiser]
+        : [raiser];
+      serve({ updated_at: at(3), ...run }, [approval()], before, "run-0");
+      const { result } = renderChat({ connected: true });
+      await waitFor(() => expect(client.runs.list).toHaveBeenCalled());
+      await act(async () => {});
+      const { interrupt, pauseConfirmed } = result.current;
+      if (outcome === "hidden") return expect(interrupt).toBeUndefined();
+      expect(interrupt).toEqual(approval());
+      expect(pauseConfirmed).toBe(
+        { confirmed: true, "left to the user": false }[outcome] ?? null
+      );
+    }
+  );
+
+  /** Has a message replace the state after it was read, before the runs are. */
+  const replaceMeanwhile = (...next: Parameters<typeof serve>) => {
+    const read = client.runs.list.getMockImplementation()!;
+    client.runs.list.mockImplementationOnce(async (id) => {
+      serve(...next);
+      return read(id);
+    });
+  };
+
+  it.each([
+    ["a message", "interrupted", message, "run-0"],
+    ["its answer", "success", answer, "run-0"],
+    // Which has no run.
+    ["a message to a terminal's turn", "success", message, null],
+  ])(
+    "gives way to the next one when %s led to that just after it was read",
+    async (_what, status, sent, writer) => {
+      const raiser = { run_id: "run-0", status, updated_at: at(1), ...message };
+      const next = { status: "success", updated_at: at(2), ...sent };
+      serve({ status: "running", ...sent }, [approval()], [raiser], writer);
+      replaceMeanwhile(next, [approval("int-2")], [raiser]);
+      const { result } = renderChat({ connected: true });
+      await waitFor(() => expect(result.current.pauseConfirmed).toBe(true));
+      await act(async () => {});
+      expect(result.current.interrupt).toEqual(approval("int-2"));
+      expect(client.threads.getState).toHaveBeenCalledTimes(2);
+    }
+  );
+
+  it("gives way each time that another run has ended since it was read", async () => {
+    const run = (n: number) => {
+      const run_id = `run-${n}`;
+      return { run_id, status: "success", updated_at: at(n), ...message };
+    };
+    serve(run(1), [approval("int-1")], [run(0)]);
+    replaceMeanwhile(run(2), [approval("int-2")], [run(1), run(0)]);
+    const read = client.threads.getState.getMockImplementation()!;
+    const { result } = renderChat({ connected: true });
+    client.threads.getState.mockImplementationOnce(async (id) => {
+      const state = await read(id);
+      replaceMeanwhile(run(3), [approval("int-3")], [run(2), run(1)]);
+      return state;
+    });
+    await waitFor(() => expect(result.current.pauseConfirmed).toBe(true));
+    await act(async () => {});
+    expect(result.current.interrupt).toEqual(approval("int-3"));
+  });
+
+  it("is not read along with a request that was already under way", async () => {
+    // The SDK answers a read without a signal with one that is still out.
+    const read = client.threads.getState.getMockImplementation()!;
+    let out: ReturnType<typeof read> | undefined;
+    client.threads.getState.mockImplementation((id, _checkpoint, options) =>
+      options?.signal ? read(id) : (out ??= read(id))
+    );
+    const raiser = { run_id: "run-0", status: "success", updated_at: at(1) };
+    serve(raiser, [approval()], [], "run-0");
+    void client.threads.getState("t-1");
+    const next = { status: "success", updated_at: at(2), ...message };
+    serve(next, [approval("int-2")], [raiser]);
+    const { result } = renderChat({ connected: true });
+    await waitFor(() => expect(result.current.pauseConfirmed).toBe(true));
+    expect(result.current.interrupt).toEqual(approval("int-2"));
+  });
+
+  it.each([
+    [
+      "none waited before",
+      () => {
+        serve({ status: "success" }, []);
+        client.setThreadRecord("t-1", { status: "busy" });
+      },
+    ],
+    [
+      "the server couldn't be read before",
+      () => {
+        serve({ status: "success" });
+        client.threads.getState.mockRejectedValueOnce(new Error("HTTP 500"));
+      },
+    ],
+  ])(
+    "is not left to the user while its run is looked up, though %s",
+    async (_what, arrange) => {
+      vi.useFakeTimers();
+      arrange();
+      const { result } = renderChat({ connected: true });
+      await advance(0);
+      expect(result.current.interrupt).toBeUndefined();
+
+      serve({ status: "success" });
+      client.runs.list.mockReturnValue(new Promise(() => {}));
+      await advance(1000);
+      expect(result.current.interrupt).toEqual(approval());
+      expect(result.current.pauseConfirmed).toBeNull();
+    }
+  );
+
+  it("stays with the user while its run is looked up once more", async () => {
+    vi.useFakeTimers();
+    serve({ status: "success" });
+    client.runs.list.mockRejectedValueOnce(new Error("HTTP 500"));
+    client.runs.list.mockReturnValueOnce(new Promise(() => {}));
+    const { result } = renderChat({ connected: true });
     await advance(1000);
-    expect(result.current.pauseConfirmed).toBe(true);
-    expect(result.current.interrupt).toBeDefined();
+    expect(client.runs.list).toHaveBeenCalledTimes(2);
+    expect(result.current.interrupt).toEqual(approval());
+    expect(result.current.pauseConfirmed).toBe(false);
   });
 
   it("goes away when the server has dropped it for a newer run", async () => {
@@ -439,7 +665,8 @@ describe("a pending approval", () => {
     const stopRun = (
       run: ServedRun,
       pending?: unknown[],
-      before?: MockRun[]
+      before?: MockRun[],
+      writer?: string | null
     ) => {
       serve({ status: "running" }, pending);
       const chat = renderChat({ connected: true });
@@ -449,7 +676,7 @@ describe("a pending approval", () => {
       act(() => stream.setMessages([...messages, prompt] as Message[]));
       act(() => stream.emitCreated({ run_id: "run-1", thread_id: "t-1" }));
       act(() => chat.result.current.abortRun());
-      serve(run, pending, before);
+      serve(run, pending, before, writer);
       act(() => stream.setLoading(false));
       return chat;
     };
@@ -587,35 +814,215 @@ describe("a pending approval", () => {
           { run_id: "run-0b", status: "interrupted", updated_at: at(1) },
           { run_id: "run-0", status: "success", updated_at: at(2) },
         ],
+        null,
       ],
-    ])("is shown, and left alone, when %s", async (_when, run, before?) => {
-      const { result } = stopRun(run, [approval()], before);
-      await waitFor(() => expect(result.current.interrupt).toBeDefined());
-      expect(result.current.pauseConfirmed).toBe(true);
-      expect(result.current.runSettled).toBe(false);
-      expect(client.threads.updateState).not.toHaveBeenCalled();
+      [
+        "the stopped run was cancelled just after the one ahead of it raised it",
+        { status: "interrupted", updated_at: at(2), ...message },
+        [{ run_id: "run-0", status: "success", updated_at: at(1), ...message }],
+        "run-0",
+      ],
+    ])(
+      "is shown, and left alone, when %s",
+      async (_when, run, before?, writer?) => {
+        const { result } = stopRun(run, [approval()], before, writer);
+        await waitFor(() => expect(result.current.interrupt).toBeDefined());
+        expect(result.current.pauseConfirmed).toBe(true);
+        expect(result.current.runSettled).toBe(false);
+        expect(client.threads.updateState).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      [
+        "a newer message",
+        "is left alone",
+        "run-2",
+        "success",
+        approval("int-2"),
+      ],
+      ["the stopped message", "stays away", "run-1", "interrupted", undefined],
+    ])(
+      "when %s has replaced it just after it was read %s",
+      async (_which, _outcome, run_id, status, next) => {
+        vi.useFakeTimers();
+        const raiser = { run_id: "run-0", updated_at: at(1), ...message };
+        const before = [{ status: "success", ...raiser }];
+        const run = {
+          run_id,
+          status: "pending",
+          updated_at: at(2),
+          ...message,
+        };
+        const { result } = stopRun(run, [approval()], before, "run-0");
+        await advance(0);
+        expect(result.current.interrupt).toBeUndefined();
+
+        replaceMeanwhile(
+          { ...run, status },
+          next ? [next] : [],
+          before,
+          run_id
+        );
+        await advance(1000);
+        expect(result.current.interrupt).toEqual(next);
+        expect(result.current.pauseConfirmed).toBe(!!next);
+        expect(client.threads.updateState).not.toHaveBeenCalled();
+      }
+    );
+
+    it.each([
+      ["was stopped", "interrupted", "run-1"],
+      ["was starting", "running", "run-1"],
+      // Not even its first state was there when the approvals were read.
+      ["was starting, all since the last read", "running", "run-0"],
+    ])(
+      "is closed though its run raised it only while a message behind that %s",
+      async (_what, status, writer) => {
+        vi.useFakeTimers();
+        const { result } = stopRun({ status: "running" }, [], [], writer);
+        const older = { run_id: "run-0", status: "success", ...message };
+        const paused = { ...older, run_id: "run-1", updated_at: at(1) };
+        const behind = { run_id: "run-2", updated_at: at(2), ...message };
+        const before = [paused, { ...older, updated_at: at(0) }];
+        replaceMeanwhile({ ...behind, status }, [approval()], before, "run-1");
+        await advance(0);
+        expect(result.current.interrupt).toBeUndefined();
+
+        const stopped = { ...behind, status: "interrupted" };
+        serve(stopped, [approval()], before, "run-1");
+        await advance(1000);
+        expect(result.current.interrupt).toBeUndefined();
+        expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE);
+      }
+    );
+
+    it.each([
+      [
+        "it was answered here, and that run stopped",
+        { status: "interrupted", ...answer },
+        "run-0",
+      ],
+      [
+        "its run was stopped, and another client answered one that no longer waited",
+        { run_id: "run-2", status: "success", ...answer },
+        "run-1",
+      ],
+    ])("is closed when %s", async (_what, run, run_id) => {
+      const raiser = { run_id, status: "success", updated_at: at(1) };
+      const before = [{ ...raiser, ...message }];
+      const newest = { updated_at: at(2), ...run };
+      const { result } = stopRun(newest, [approval()], before, run_id);
+      await waitFor(() =>
+        expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE)
+      );
+      expect(result.current.interrupt).toBeUndefined();
     });
 
-    it("stays away when a run queued behind the stopped one comes next", async () => {
+    it("is closed though the server has marked its task as cancelled", async () => {
+      // So it does when Stop comes while the approved command works.
       vi.useFakeTimers();
-      const { result } = stopRun({ run_id: "run-2", status: "pending" });
-      act(() => stream.setInterrupt(approval()));
-      await advance(0);
-      expect(result.current.interrupt).toBeUndefined();
-
-      // It has started, but written nothing yet.
-      serve({ run_id: "run-2", status: "running" });
-      await advance(1000);
-      expect(result.current.interrupt).toBeUndefined();
-
-      serve({ run_id: "run-2", status: "running" }, []);
-      await advance(2000);
-      expect(result.current.interrupt).toBeUndefined();
-      expect(result.current.runSettled).toBe(false);
+      const raiser = { run_id: "run-0", status: "success", updated_at: at(1) };
+      const run = { status: "interrupted", updated_at: at(2), ...answer };
+      const { result } = stopRun(run, [], [{ ...raiser, ...message }], "run-0");
+      client.setThreadState("t-1", {
+        metadata: { run_id: "run-0" },
+        next: ["tools"],
+        tasks: [{ interrupts: [approval()], error: "CancelledError()" }],
+        values: { messages },
+      });
       await advance(60_000);
       expect(result.current.interrupt).toBeUndefined();
-      expect(client.threads.updateState).not.toHaveBeenCalled();
+      expect(client.threads.updateState).toHaveBeenCalledTimes(1);
+      expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE);
     });
+
+    it.each([
+      ["message sent next failed to start", "error", message, "run-1"],
+      [
+        "message sent next was cancelled in the queue",
+        "interrupted",
+        message,
+        "run-1",
+      ],
+      [
+        "next two were, the first one with Stop",
+        "interrupted",
+        message,
+        "run-1",
+        ["run-2", "run-3"],
+      ],
+      // The stopped run had answered one of two that another client's raised.
+      [
+        "message sent next failed to start, and one of two waits",
+        "error",
+        answer,
+        "run-0",
+      ],
+    ])(
+      "is closed later when the %s",
+      async (_what, status, sent, writer, next = ["run-2"]) => {
+        // The queue goes on as soon as the stream has ended.
+        const read = client.runs.list.getMockImplementation()!;
+        client.runs.list.mockReturnValue(new Promise(() => {}));
+        const raiser = {
+          run_id: "run-0",
+          status: "success",
+          updated_at: at(0),
+        };
+        const paused = { status: "success", updated_at: at(1), ...sent };
+        const before: MockRun[] = [{ ...raiser, ...message }];
+        const { result } = stopRun(paused, [approval()], before, writer);
+        await waitFor(() => expect(client.runs.list).toHaveBeenCalled());
+        next.forEach((run_id, i) => {
+          if (i > 0) act(() => result.current.abortRun());
+          if (i > 0) act(() => stream.setLoading(false));
+          act(() => {
+            expect(result.current.sendMessage("never mind")).toBe(true);
+          });
+          act(() => stream.setLoading(true));
+          act(() => stream.emitCreated({ run_id, thread_id: "t-1" }));
+        });
+        client.runs.list.mockImplementation(read);
+        before.unshift({ run_id: "run-1", ...paused });
+        const last = { run_id: next.at(-1), status, updated_at: at(2) };
+        serve({ ...last, ...message }, [approval()], before, writer);
+        act(() => stream.setLoading(false));
+        await waitFor(() =>
+          expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE)
+        );
+        expect(result.current.interrupt).toBeUndefined();
+      }
+    );
+
+    it.each([
+      ["", "run-1"],
+      [", and the server doesn't say which run raised it", null],
+    ])(
+      "stays away when a run queued behind the stopped one comes next%s",
+      async (_what, writer) => {
+        vi.useFakeTimers();
+        const before = [{ run_id: "run-1", status: "interrupted" }];
+        const next = { run_id: "run-2", status: "pending" };
+        const { result } = stopRun(next, [approval()], before, writer);
+        act(() => stream.setInterrupt(approval()));
+        await advance(0);
+        expect(result.current.interrupt).toBeUndefined();
+
+        // It has started, but written nothing yet.
+        serve({ ...next, status: "running" }, [approval()], before, writer);
+        await advance(1000);
+        expect(result.current.interrupt).toBeUndefined();
+
+        serve({ ...next, status: "running" }, [], before);
+        await advance(2000);
+        expect(result.current.interrupt).toBeUndefined();
+        expect(result.current.runSettled).toBe(false);
+        await advance(60_000);
+        expect(result.current.interrupt).toBeUndefined();
+        expect(client.threads.updateState).not.toHaveBeenCalled();
+      }
+    );
 
     it.each([
       ["newer run", { run_id: "run-2", status: "running" }],
@@ -623,38 +1030,60 @@ describe("a pending approval", () => {
         "run the stopped one was queued behind",
         { status: "interrupted", updated_at: at(2) },
         [{ run_id: "run-0", status: "running", updated_at: at(1) }],
+        null,
       ],
-    ])("leaves the calls of a %s running", async (_which, run, before?) => {
-      const { result } = stopRun(run, [], before);
-      // One answered before the stop, in the history the stream has.
-      act(() => stream.setInterrupt(approval()));
-      expect(result.current.runSettled).toBe(true);
-      await waitFor(() => expect(result.current.runSettled).toBe(false));
-      expect(result.current.interrupt).toBeUndefined();
-    });
+      [
+        "run that wrote the state, and the stopped one was queued behind,",
+        { status: "interrupted", updated_at: at(2) },
+        [{ run_id: "run-0", status: "running", updated_at: at(1) }],
+        "run-0",
+      ],
+    ])(
+      "leaves the calls of a %s running",
+      async (_which, run, before?, writer?) => {
+        const { result } = stopRun(run, [], before, writer);
+        // One answered before the stop, in the history the stream has.
+        act(() => stream.setInterrupt(approval()));
+        expect(result.current.runSettled).toBe(true);
+        await waitFor(() => expect(result.current.runSettled).toBe(false));
+        expect(result.current.interrupt).toBeUndefined();
+      }
+    );
 
-    it("is closed when an earlier run stopped here raised it", async () => {
-      // That one was still ending when the next message was sent, and stopped.
-      const { result } = stopRun({ status: "running" }, []);
-      await waitFor(() => expect(client.runs.list).toHaveBeenCalled());
-      act(() => {
-        expect(result.current.sendMessage("never mind")).toBe(true);
-      });
-      act(() => stream.setLoading(true));
-      act(() => stream.emitCreated({ run_id: "run-2", thread_id: "t-1" }));
-      act(() => result.current.abortRun());
-      serve(
-        { run_id: "run-2", status: "interrupted", updated_at: at(1) },
-        [approval()],
-        [{ run_id: "run-1", status: "success", updated_at: at(2) }]
-      );
-      act(() => stream.setLoading(false));
+    it.each([
+      ["was stopped as well", true],
+      // Its stream ended early, so the Stop only reached the message behind it.
+      ["was still at work", false],
+    ])(
+      "is closed when an earlier run of this page raised it, which %s",
+      async (_what, stopped) => {
+        serve({ status: "running" }, []);
+        const { result } = renderChat({ connected: true });
+        act(() => stream.setLoading(true));
+        act(() => stream.emitCreated({ run_id: "run-1", thread_id: "t-1" }));
+        if (stopped) act(() => result.current.abortRun());
+        act(() => stream.setLoading(false));
+        await act(async () => {});
+        act(() => {
+          expect(result.current.sendMessage("never mind")).toBe(true);
+        });
+        act(() => stream.setLoading(true));
+        act(() => stream.emitCreated({ run_id: "run-2", thread_id: "t-1" }));
+        act(() => result.current.abortRun());
+        serve(
+          { run_id: "run-2", status: "interrupted", updated_at: at(1) },
+          [approval()],
+          [{ run_id: "run-1", status: "success", updated_at: at(2) }],
+          "run-1"
+        );
+        act(() => stream.setLoading(false));
 
-      await waitFor(() =>
-        expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE)
-      );
-      expect(result.current.interrupt).toBeUndefined();
-    });
+        await waitFor(() =>
+          expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE)
+        );
+        expect(result.current.interrupt).toBeUndefined();
+      }
+    );
 
     it("is closed when Stop came before the page had its run's id", async () => {
       serve({ status: "running" });
@@ -675,6 +1104,49 @@ describe("a pending approval", () => {
         expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE)
       );
       expect(result.current.interrupt).toBeUndefined();
+    });
+
+    it("is closed when that run goes on, though a message behind it was stopped later", async () => {
+      vi.useFakeTimers();
+      serve({ status: "success" }, []);
+      const { result } = renderChat({ connected: true });
+      await advance(0);
+      act(() => {
+        expect(result.current.sendMessage("run it")).toBe(true);
+      });
+      act(() => stream.setLoading(true));
+      act(() => result.current.abortRun());
+      const run = { run_id: "run-2", ...message };
+      const behind = { run_id: "run-3", ...message };
+      const stopped = { ...behind, status: "interrupted", updated_at: at(2) };
+      serve(stopped, [], [{ ...run, status: "running", updated_at: at(1) }]);
+      act(() => stream.setLoading(false));
+      await advance(0);
+
+      const paused = { ...run, status: "success", updated_at: at(3) };
+      serve(stopped, [approval()], [paused], "run-2");
+      await advance(1000);
+      expect(result.current.interrupt).toBeUndefined();
+      expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE);
+    });
+
+    it("is left alone when Stop came before the page had its run's id, just after another run raised it", async () => {
+      serve({ status: "running" });
+      const { result } = renderChat({ connected: true });
+      await waitFor(() => expect(result.current.interrupt).toBeDefined());
+      act(() => {
+        expect(result.current.sendMessage("run it")).toBe(true);
+      });
+      act(() => stream.setLoading(true));
+      act(() => result.current.abortRun());
+      const stopped = { status: "interrupted", updated_at: at(2), ...message };
+      const raiser = { run_id: "run-0", status: "success", updated_at: at(1) };
+      serve(stopped, [approval()], [{ ...raiser, ...message }], "run-0");
+      act(() => stream.setLoading(false));
+
+      await waitFor(() => expect(result.current.pauseConfirmed).toBe(true));
+      expect(result.current.interrupt).toEqual(approval());
+      expect(client.threads.updateState).not.toHaveBeenCalled();
     });
 
     it("is told from a newer run's when Stop came before the page had its run's id", async () => {
