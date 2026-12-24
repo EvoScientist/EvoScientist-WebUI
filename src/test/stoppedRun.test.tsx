@@ -1,7 +1,8 @@
 // @vitest-environment jsdom
 //
-// A run another client stops while it works (a TUI, a channel, another tab).
-// From langgraph-api 0.18 its stream ends with an `error` event that names
+// A run that is stopped while it works, by another client (a TUI, a channel,
+// another tab) or by Stop here. From langgraph-api 0.18 the stream of one
+// another client stopped ends with an `error` event that names
 // `UserInterrupt`, which is a stop and not a failure: no toast, and the run
 // must not be joined again. Runs useChat on the real `useStream` (not the
 // mock in mockUseStream.ts) and a fake client, so it also pins the key the
@@ -53,12 +54,17 @@ vi.mock("sonner", () => ({
 
 type StreamEvent = { event: string; data: unknown };
 
-/** A client whose runs stream `events`, after `released` when given. */
-function fakeClient(events: StreamEvent[], released?: Promise<void>) {
+/** A client whose runs stream `events`, after `released` when given, on a
+ *  thread that waits for `approval` and whose latest run is `run`. */
+function fakeClient(
+  events: StreamEvent[],
+  released?: Promise<void>,
+  waiting?: { approval: unknown; run: { run_id: string; status: string } }
+) {
   const head = {
     values: { messages: [] },
-    next: [],
-    tasks: [],
+    next: waiting ? ["tools"] : [],
+    tasks: waiting ? [{ interrupts: [waiting.approval] }] : [],
     checkpoint: {
       thread_id: THREAD,
       checkpoint_ns: "",
@@ -69,8 +75,13 @@ function fakeClient(events: StreamEvent[], released?: Promise<void>) {
     metadata: {},
     created_at: "2026-12-20T00:00:00Z",
   };
-  async function* play() {
-    await released;
+  async function* play(signal?: AbortSignal) {
+    const stopped = new Promise((_, reject) => {
+      signal?.addEventListener("abort", () =>
+        reject(new DOMException("aborted", "AbortError"))
+      );
+    });
+    await Promise.race([released, stopped]);
     yield* events;
   }
   return {
@@ -94,14 +105,19 @@ function fakeClient(events: StreamEvent[], released?: Promise<void>) {
           _assistant: string,
           payload: {
             onRunCreated?: (run: unknown) => void;
+            signal?: AbortSignal;
           }
         ) => {
           payload.onRunCreated?.({ run_id: RUN, thread_id: THREAD });
-          return play();
+          return play(payload.signal);
         }
       ),
-      joinStream: vi.fn(() => play()),
+      joinStream: vi.fn(
+        (_thread: string, _run: string, options?: { signal?: AbortSignal }) =>
+          play(options?.signal)
+      ),
       cancel: vi.fn(async () => {}),
+      list: vi.fn(async () => (waiting ? [waiting.run] : [])),
     },
   };
 }
@@ -114,7 +130,7 @@ const ended = (name: string): StreamEvent => ({
   },
 });
 
-describe("a run stopped by another client", () => {
+describe("a stopped run", () => {
   const revalidate = vi.fn();
 
   beforeEach(() => {
@@ -231,6 +247,61 @@ describe("a run stopped by another client", () => {
     const [first, second] = vi.mocked(toast.error).mock.calls;
     expect(second[0]).toBe("Error: HTTP 403");
     expect(second[1]?.id).not.toBe(first[1]?.id);
+  });
+
+  // Which run Stop ended comes from the SDK: it reports the id of a run it
+  // sends, and keeps the one it joins on opening in sessionStorage.
+  describe.each([
+    ["sent", (client: ReturnType<typeof fakeClient>) => send(client)],
+    [
+      "joined",
+      async (client: ReturnType<typeof fakeClient>) => {
+        sessionStorage.setItem(STORED, RUN);
+        const chat = open(client);
+        await waitFor(() => expect(client.runs.joinStream).toHaveBeenCalled());
+        return chat;
+      },
+    ],
+  ])("by Stop, after this page %s it", (_label, start) => {
+    const approval = {
+      id: "int-1",
+      value: { action_requests: [{ name: "execute", args: {} }] },
+    };
+    const stopWith = async (run: { run_id: string; status: string }) => {
+      const never = new Promise<void>(() => {});
+      const client = fakeClient([], never, { approval, run });
+      const chat = await start(client);
+      await waitFor(() => expect(chat.result.current.isLoading).toBe(true));
+      act(() => chat.result.current.abortRun());
+      expect(client.runs.cancel).toHaveBeenCalledWith(THREAD, RUN);
+      return { client, chat };
+    };
+
+    it("leaves no approval behind", async () => {
+      const { client, chat } = await stopWith({
+        run_id: RUN,
+        status: "interrupted",
+      });
+      await waitFor(() =>
+        expect(client.threads.updateState).toHaveBeenCalledWith(THREAD, {
+          values: null,
+          asNode: "__end__",
+          signal: expect.any(AbortSignal),
+        })
+      );
+      expect(chat.result.current.interrupt).toBeUndefined();
+    });
+
+    it("leaves a newer run's approval alone", async () => {
+      const { client, chat } = await stopWith({
+        run_id: LATER_RUN,
+        status: "success",
+      });
+      await waitFor(() =>
+        expect(chat.result.current.interrupt).toEqual(approval)
+      );
+      expect(client.threads.updateState).not.toHaveBeenCalled();
+    });
   });
 
   // The core's checkpointer can't roll a run back: the server leaves it

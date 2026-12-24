@@ -13,14 +13,12 @@ import {
   type UseStreamOptions,
   type UseStreamThread,
 } from "@langchain/langgraph-sdk/react";
-import { type Message } from "@langchain/langgraph-sdk";
+import { type Message, type Run } from "@langchain/langgraph-sdk";
 import { v4 as uuidv4 } from "uuid";
 import type { TodoItem } from "@/app/types/types";
 import { useClient } from "@/providers/ClientProvider";
 import { useQueryState } from "nuqs";
 import { pickThreadMessages } from "@/lib/threadMessages";
-import { pinnedSkillName } from "@/lib/pinnedSkill";
-import { isRubricRevision } from "@/lib/rubricRevision";
 import { withoutNestedRuns } from "@/lib/nestedRuns";
 import type { GoalRequest } from "@/lib/goalCommand";
 import {
@@ -194,23 +192,6 @@ export function interruptValueKey(i: unknown): string | null {
 // Thread statuses under which no run can still be producing tool results.
 // "busy" is a run in flight; anything unlisted is a state we do not know.
 const SETTLED_THREAD_STATUSES = new Set(["idle", "interrupted", "error"]);
-
-function lastHumanMessageId(messages: readonly unknown[]): string | null {
-  for (let i = messages.length - 1; i >= 0; i--) {
-    const m = messages[i] as Message | null;
-    // The pinned-skill message and the grader's request for revisions are
-    // not user turns; counting one would read the stopped turn's own
-    // late-arriving message as a new turn.
-    if (
-      m?.type === "human" &&
-      pinnedSkillName(m) === null &&
-      !isRubricRevision(m)
-    ) {
-      return typeof m.id === "string" ? m.id : null;
-    }
-  }
-  return null;
-}
 
 function hasActionableInterrupt(i: unknown): boolean {
   if (!i || typeof i !== "object") return false;
@@ -421,6 +402,10 @@ export function useChat({
   // A goal request sends no message: the /goal text it came from, until
   // the backend has made its run.
   const unsentGoalRef = useRef<string | null>(null);
+  // The runs this page streamed, the latest first: Stop ends one of these. The
+  // latest is null while the server hasn't named it; the follow-up poll then
+  // takes the thread's.
+  const streamedRunsRef = useRef<(string | null)[]>([]);
 
   const [dynamicWorkflows, setDynamicWorkflows] = useState<WorkflowMap>({});
   const workflowThreadIdRef = useRef(threadId);
@@ -774,7 +759,8 @@ export function useChat({
       toast.error(text, Object.keys(options).length > 0 ? options : undefined);
     },
     // The backend made the run, so a goal request was not refused.
-    onCreated: () => {
+    onCreated: (run) => {
+      streamedRunsRef.current[0] = run.run_id;
       unsentGoalRef.current = null;
       onHistoryRevalidate?.();
     },
@@ -939,6 +925,7 @@ export function useChat({
   // project's key. Reads only refs and stable setters, so one instance
   // serves every render.
   const startRun = useCallback((): string | null => {
+    streamedRunsRef.current.unshift(null);
     const run = runStateRef.current;
     const key =
       run.binding.kind === "open" || run.binding.kind === "unbound"
@@ -1048,52 +1035,56 @@ export function useChat({
   // surface BOTH the interrupt and that snapshot's messages. Stops as soon as
   // the interrupt is found or the run is truly done (`next` empty); a new run
   // (isLoading→true) clears it. Not an unbounded poll — that would race the
-  // live stream and revive resolved interrupts.
+  // live stream and revive resolved interrupts. Only a run that still works
+  // behind an approval, or after Stop, is followed further, to its end.
   const [fetchedInterrupt, setFetchedInterrupt] =
     useState<typeof stream.interrupt>(undefined);
-  // Content key of an interrupt the server confirmed RESOLVED. The getter
-  // suppresses a stale `stream.interrupt` (e.g. one re-surfaced from SDK history
-  // after approving) ONLY when it matches this key — so a genuinely new
-  // interrupt is never hidden (the old global-null sentinel hid everything).
+  // Content key of an interrupt known to be RESOLVED: the server confirmed it,
+  // or a newer turn was sent. The getter suppresses a stale `stream.interrupt`
+  // (e.g. one re-surfaced from SDK history after approving) ONLY when it matches
+  // this key — so a genuinely new interrupt is never hidden (the old global-null
+  // sentinel hid everything).
   const [resolvedInterruptKey, setResolvedInterruptKey] = useState<
     string | null
+  >(null);
+  // Content key of the interrupt the server says the latest run PAUSED on;
+  // false when it doesn't say so, null while that is open. An approval stays
+  // pending after its run was stopped too, so none is answered for the user
+  // until this confirms that it still waits.
+  const [pausedInterruptKey, setPausedInterruptKey] = useState<
+    string | false | null
   >(null);
   const [fetchedMessages, setFetchedMessages] = useState<Message[] | null>(
     null
   );
   const [fetchedThreadId, setFetchedThreadId] = useState<string | null>(null);
-  const recoveryRunRef = useRef(0);
+  // The poll under way, given up when the next one starts or a turn is sent.
+  const pollRef = useRef<AbortController>(undefined);
   // Set when the user explicitly abandons the current run via the Stop button.
-  // While set, the exposed `interrupt` is forced to `undefined` so NO approval
-  // surfaces - not the one on screen, not the next one the aborted run pauses
-  // on, whether it arrives via the live `stream.interrupt` or the recovery
-  // poll below. Without this, approving one tool call and then hitting Stop
-  // drops the user back onto the *next* tool call's approval. Reset when a
-  // genuinely new turn starts (`sendMessage` / `resumeInterrupt`).
-  //
-  // Two forms of the same flag: the ref is read inside the poll's async closure
-  // (state would be stale there); the state drives the reactive `interrupt`
-  // getter. They are always set/reset together.
+  // Reset when a genuinely new turn starts (`sendMessage` / `resumeInterrupt`),
+  // and when the poll finds that another client's run has the thread: its
+  // approvals are not ours to hide.
   const userAbortedRef = useRef(false);
-  const [userAborted, setUserAborted] = useState(false);
-  // The turn Stop was pressed on (id of its human message). Stop abandons that
-  // run, not whatever runs on the thread afterwards: once the server shows a
-  // newer turn — another tab, a cron run — its approvals are not ours to hide.
-  const abortedTurnRef = useRef<string | null>(null);
+  // Whether the latest run was stopped: with that button, or by another client
+  // as the poll below finds out. While set, the exposed `interrupt` is forced
+  // to `undefined` so NO approval surfaces - not the one on screen, not the
+  // next one the stopped run pauses on, whether it arrives via the live
+  // `stream.interrupt` or the poll. Without this, approving one tool call and
+  // then hitting Stop drops the user back onto the *next* tool call's approval.
+  const [runStopped, setRunStopped] = useState(false);
   // The thread the server last confirmed as "not busy, nothing pending" — see
   // `runSettled` below.
   const [settledThreadId, setSettledThreadId] = useState<string | null>(null);
   // The abandon is scoped to the thread Stop was pressed on. ChatProvider is
   // remounted on thread switches today (chatSessionRevision), so this reset is
   // belt-and-braces for any future path that swaps `threadId` inside a mounted
-  // instance — without it the recovery poll would mark the next thread's
-  // genuine interrupt resolved. `resolvedInterruptKey` is the other half of
-  // the same suppression mechanism and the interrupt getter reads it with no
-  // threadId guard of its own, so it resets here too.
+  // instance — without it the recovery poll would end the next thread's
+  // genuine interrupt on the server. `resolvedInterruptKey` is the other half
+  // of the same suppression mechanism and the interrupt getter reads it with
+  // no threadId guard of its own, so it resets here too.
   useEffect(() => {
     userAbortedRef.current = false;
-    abortedTurnRef.current = null;
-    setUserAborted(false);
+    setRunStopped(false);
     setResolvedInterruptKey(null);
   }, [threadId]);
 
@@ -1245,12 +1236,18 @@ export function useChat({
       setSettledThreadId(null);
       return;
     }
-    if (stream.isLoading) {
-      recoveryRunRef.current += 1;
+    const loading = stream.isLoading;
+    if (loading) {
+      // `useStream` reports no id for a run it joins, but remembers it here.
+      if (streamedRunsRef.current.length === 0) {
+        streamedRunsRef.current[0] = window.sessionStorage.getItem(
+          `lg:stream:${threadId}`
+        );
+      }
       setFetchedInterrupt(undefined);
-      setResolvedInterruptKey(null);
+      setPausedInterruptKey(null);
+      setRunStopped(userAbortedRef.current);
       setSettledThreadId(null);
-      return;
     }
     // The live stream count at the moment it settled. If the server's persisted
     // state has MORE messages than this, the stream ended early and dropped the
@@ -1258,13 +1255,20 @@ export function useChat({
     // plus its approval interrupt. Either way we backfill from thread state
     // (the same data a thread-switch re-fetch would pull in).
     const baseline = stream.messages.length;
-    const recoveryRunId = ++recoveryRunRef.current;
-    let cancelled = false;
-    let tries = 0;
-    let timer: ReturnType<typeof setTimeout> | undefined;
+    pollRef.current?.abort();
+    const poll = new AbortController();
+    pollRef.current = poll;
+    let listed = !!fetchedInterrupt;
+    let tries = 1;
+    let waits = 0;
     const MAX_TRIES = 15;
+    const askAgain = (works = false) => {
+      // A run at work is followed to its end, asked ever more rarely.
+      if (works) setTimeout(attempt, 1000 * Math.min(++waits, 10));
+      else if (tries++ < MAX_TRIES) setTimeout(attempt, 1000);
+    };
     const attempt = async () => {
-      tries += 1;
+      if (poll.signal.aborted) return;
       try {
         const goalRead = ++goalReadRef.current;
         const [state, threadRecord] = await Promise.all([
@@ -1278,7 +1282,7 @@ export function useChat({
             values?: { messages?: Message[] };
           }>,
         ]);
-        if (cancelled || recoveryRunRef.current !== recoveryRunId) return;
+        if (poll.signal.aborted) return;
         applyGoalRead(goalRead, threadId, state.values);
         const msgs = pickThreadMessages(
           state.values?.messages,
@@ -1287,37 +1291,12 @@ export function useChat({
         const pending = latestTaskInterrupt(state.tasks);
         const stillPending = Array.isArray(state.next) && state.next.length > 0;
         const safePending = normalizePendingInterrupt(pending);
-        if (
-          userAbortedRef.current &&
-          abortedTurnRef.current !== null &&
-          Array.isArray(msgs)
-        ) {
-          const serverTurn = lastHumanMessageId(msgs);
-          if (serverTurn !== null && serverTurn !== abortedTurnRef.current) {
-            userAbortedRef.current = false;
-            abortedTurnRef.current = null;
-            setUserAborted(false);
-          }
-        }
-        if (safePending && hasActionableInterrupt(safePending)) {
-          // Something is waiting on the user (or was abandoned by them, below):
+        const waiting = hasActionableInterrupt(safePending);
+        if (waiting) {
+          listed = true;
+          // Something is waiting on the user, unless its run was stopped:
           // either way this poll says nothing about the calls being dead.
           setSettledThreadId(null);
-          if (userAbortedRef.current) {
-            // The user hit Stop/Reject on this run: treat it as a real
-            // interruption. Don't re-surface the approval the run paused on —
-            // mark it resolved so neither the fetched nor the live path renders
-            // the card, backfill messages, and stop polling.
-            setFetchedInterrupt(undefined);
-            setResolvedInterruptKey(
-              interruptValueKey(coerceInterrupt(safePending))
-            );
-            if (Array.isArray(msgs)) {
-              setFetchedThreadId(threadId);
-              setFetchedMessages(msgs);
-            }
-            return;
-          }
           // Tool-approval interrupt reached — surface it and its matching message
           // snapshot together. Mixing live messages with fetched interrupts is the
           // race that hides approval cards for repeated execute calls.
@@ -1329,61 +1308,101 @@ export function useChat({
             setFetchedThreadId(threadId);
             setFetchedMessages(msgs);
           }
-          return;
-        }
-        // No approval is pending. If the server also says the thread is not
-        // busy, nothing can still produce a result for a tool call that has none
-        // (a cancelled run leaves `next` populated for good, so `next` alone
-        // cannot tell). "busy" means the stream merely settled early; a missing
-        // status means we don't know — both keep the spinners.
-        // Every poll answers afresh — a run started elsewhere can pick the
-        // thread up again — and only statuses known to mean "nothing is running"
-        // count, so a server with states of its own never reads as finished.
-        const serverSettled = SETTLED_THREAD_STATUSES.has(
-          threadRecord.status ?? ""
-        );
-        setSettledThreadId(serverSettled ? threadId : null);
-        // Backfill only after the live stream is idle. During active streaming the
-        // live message list owns rendering; this recovery loop is for dropped tail
-        // state after the stream has settled.
-        if (Array.isArray(msgs) && msgs.length > baseline) {
-          setFetchedThreadId(threadId);
-          setFetchedMessages(msgs);
-        }
-        if (!stillPending || serverSettled) {
-          // A failed/cancelled run can retain `next` after its approval was
-          // resolved. The server has no actionable interrupt and is no longer
-          // busy, so suppress the stale SDK approval even in that case. Key it
-          // by identity so a genuinely new approval still shows.
-          setFetchedInterrupt(undefined);
-          setResolvedInterruptKey(
-            interruptValueKey(coerceInterrupt(stream.interrupt))
+        } else {
+          // No approval is pending. If the server also says the thread is not
+          // busy, nothing can still produce a result for a tool call that has none
+          // (a cancelled run leaves `next` populated for good, so `next` alone
+          // cannot tell). "busy" means the stream merely settled early; a missing
+          // status means we don't know — both keep the spinners.
+          // Every poll answers afresh — a run started elsewhere can pick the
+          // thread up again — and only statuses known to mean "nothing is running"
+          // count, so a server with states of its own never reads as finished.
+          const serverSettled = SETTLED_THREAD_STATUSES.has(
+            threadRecord.status ?? ""
           );
-          if (Array.isArray(msgs)) {
+          setSettledThreadId(serverSettled ? threadId : null);
+          // Backfill only after the live stream is idle. During active streaming the
+          // live message list owns rendering; this recovery loop is for dropped tail
+          // state after the stream has settled.
+          if (Array.isArray(msgs) && msgs.length > baseline) {
             setFetchedThreadId(threadId);
             setFetchedMessages(msgs);
           }
-          if (!stillPending) return;
+          if (!stillPending || serverSettled || listed) {
+            // A failed/cancelled run can retain `next` after its approval was
+            // resolved. The server has no actionable interrupt and is no longer
+            // busy, so suppress the stale SDK approval even in that case. Key it
+            // by identity so a genuinely new approval still shows. One that an
+            // earlier read listed is over even while the thread is busy.
+            setFetchedInterrupt(undefined);
+            setResolvedInterruptKey(liveInterruptKey);
+            if (Array.isArray(msgs)) {
+              setFetchedThreadId(threadId);
+              setFetchedMessages(msgs);
+            }
+          }
         }
-        // Keep the bounded follow-up when `next` remains: a run started in
-        // another tab can become busy or reach a new approval during this window.
-        if (stillPending && tries < MAX_TRIES && !cancelled) {
-          timer = setTimeout(attempt, 1000);
+        // The thread's newest runs, when an answer hangs on them. Read after the
+        // state, not with it: an older run could otherwise vouch for the
+        // approval of one started in between.
+        const runs =
+          waiting || liveInterruptKey || userAbortedRef.current
+            ? await client.runs.list(threadId)
+            : [];
+        if (poll.signal.aborted) return;
+        // The run that has the thread, or had it last. Not simply the newest:
+        // one cancelled in the queue ended before the run ahead of it.
+        const run: Run | undefined =
+          runs.find(({ status }) => status === "running") ??
+          runs.reduce((a, b) => (b.updated_at > a.updated_at ? b : a), runs[0]);
+        const queued = runs.some(({ status }) => status === "pending");
+        const works = queued || run?.status === "running";
+        if (run && !queued) {
+          const streamed = streamedRunsRef.current;
+          if (streamed[0] === null) streamed[0] = run.run_id;
+          // Once a run this page didn't stream has the thread, what waits is
+          // no longer ours to hide, except that until that one has ended the
+          // server can still list what waited before it.
+          if (!streamed.includes(run.run_id) && !(waiting && works)) {
+            userAbortedRef.current = false;
+            // What only the stream still lists was answered or dropped.
+            if (!waiting) setResolvedInterruptKey(liveInterruptKey);
+          }
+        }
+        setRunStopped(userAbortedRef.current || run?.status === "interrupted");
+        setPausedInterruptKey(
+          works
+            ? null
+            : run?.status === "success" && interruptValueKey(safePending)
+        );
+        if (works || (stillPending && !waiting)) {
+          // Keep the bounded follow-up when `next` remains: a run started in
+          // another tab can become busy or reach a new approval during this window.
+          askAgain(works);
+        } else if (waiting && userAbortedRef.current) {
+          // End the pause on the server too, as the terminal's stop does, so
+          // that no page opened later takes the approval for one that waits.
+          await client.threads.updateState(threadId, {
+            values: null,
+            asNode: "__end__",
+            signal: poll.signal,
+          });
         }
       } catch {
-        if (
-          !cancelled &&
-          recoveryRunRef.current === recoveryRunId &&
-          tries < MAX_TRIES
-        ) {
-          timer = setTimeout(attempt, 1000);
-        }
+        if (poll.signal.aborted) return;
+        // Whether the approval still waits can't be told: the user may decide.
+        setPausedInterruptKey(false);
+        askAgain();
       }
     };
-    void attempt();
+    if (!loading) void attempt();
     return () => {
-      cancelled = true;
-      if (timer) clearTimeout(timer);
+      // A stop is seen through even when the chat is left: opened again, it
+      // would take the approval for one that waits.
+      if (!userAbortedRef.current) poll.abort();
+      // By then the stream's end has started another poll, unless this is the
+      // chat being left.
+      else if (loading) setTimeout(attempt);
     };
     // Precise deps on purpose: the whole `stream` object (and `stream.interrupt`
     // itself) is new each render and would loop the getState fetch.
@@ -1393,7 +1412,10 @@ export function useChat({
   const liveInterrupt = coerceInterrupt(
     stream.interrupt
   ) as typeof stream.interrupt;
-  const interrupt = userAborted
+  // The turn is over: stopped, or nothing works on the thread and nothing on it
+  // waits for the user.
+  const settled = runStopped || (!!threadId && settledThreadId === threadId);
+  const interrupt = settled
     ? undefined
     : fetchedThreadId === threadId && fetchedInterrupt
     ? fetchedInterrupt
@@ -1402,6 +1424,10 @@ export function useChat({
         interruptValueKey(liveInterrupt) !== resolvedInterruptKey)
     ? liveInterrupt
     : undefined;
+  const pauseConfirmed =
+    typeof pausedInterruptKey === "string"
+      ? pausedInterruptKey === interruptValueKey(interrupt) || null
+      : pausedInterruptKey;
   // Prefer the backfilled snapshot when it is "ahead" of the live stream — i.e.
   // the stream ended early and dropped the tail. "Ahead" means either MORE
   // messages, or (once settled) the SAME number of messages but MORE total text:
@@ -1485,11 +1511,14 @@ export function useChat({
       setFetchedInterrupt(undefined);
       setFetchedMessages(null);
       setFetchedThreadId(null);
-      setResolvedInterruptKey(null);
+      // Nothing that waited before this turn still does, though the stream
+      // lists it until the new run reports.
+      setResolvedInterruptKey(
+        interruptValueKey(coerceInterrupt(streamRef.current.interrupt))
+      );
       userAbortedRef.current = false;
-      abortedTurnRef.current = null;
-      setUserAborted(false);
-      recoveryRunRef.current += 1;
+      setRunStopped(false);
+      pollRef.current?.abort();
       retryTracker.reset();
       const newMessage: Message = { id: uuidv4(), type: "human", content };
       lastSubmittedHumanIdRef.current = newMessage.id ?? null;
@@ -1566,11 +1595,13 @@ export function useChat({
       setFetchedInterrupt(undefined);
       setFetchedMessages(null);
       setFetchedThreadId(null);
-      setResolvedInterruptKey(null);
+      // As in sendMessage.
+      setResolvedInterruptKey(
+        interruptValueKey(coerceInterrupt(streamRef.current.interrupt))
+      );
       userAbortedRef.current = false;
-      abortedTurnRef.current = null;
-      setUserAborted(false);
-      recoveryRunRef.current += 1;
+      setRunStopped(false);
+      pollRef.current?.abort();
       retryTracker.reset();
       lastSubmittedHumanIdRef.current = null;
       unsentGoalRef.current = text?.trim() || null;
@@ -1615,9 +1646,8 @@ export function useChat({
       setFetchedThreadId(null);
       setResolvedInterruptKey(null);
       userAbortedRef.current = false;
-      abortedTurnRef.current = null;
-      setUserAborted(false);
-      recoveryRunRef.current += 1;
+      setRunStopped(false);
+      pollRef.current?.abort();
       retryTracker.reset();
       lastSubmittedHumanIdRef.current = null;
       unsentGoalRef.current = null;
@@ -1648,14 +1678,11 @@ export function useChat({
 
   // Abandon the current run when the user hits Stop and hand control back to
   // the composer. `stream.stop()` cancels the run server-side
-  // (`action="interrupt"`) and aborts the local reader. The `userAbortedRef`
-  // guard in the recovery poll keeps the interrupt the run paused on from
-  // being re-surfaced - without it, approving one tool call and then hitting
-  // Stop drops the user back onto the next tool call's approval.
+  // (`action="interrupt"`) and aborts the local reader. The recovery poll then
+  // ends the pause the run left on the server, if any.
   const abortRun = useCallback(() => {
     userAbortedRef.current = true;
-    abortedTurnRef.current = lastHumanMessageId(streamRef.current.messages);
-    setUserAborted(true);
+    setRunStopped(true);
     lastSubmittedHumanIdRef.current = null;
     unsentGoalRef.current = null;
     retryTracker.reset();
@@ -1733,12 +1760,9 @@ export function useChat({
     messages,
     isLoading: stream.isLoading,
     // Nothing can still produce a result for this thread's unanswered tool
-    // calls: the user pressed Stop, or the server confirmed the thread is not
+    // calls: the run was stopped, or the server confirmed the thread is not
     // busy with no approval pending. Drives "stopped" instead of a spinner.
-    runSettled:
-      !!threadId &&
-      !stream.isLoading &&
-      (userAborted || settledThreadId === threadId),
+    runSettled: !!threadId && !stream.isLoading && settled,
     isThreadLoading: stream.isThreadLoading,
     /** The graph the open thread runs on. */
     threadGraph,
@@ -1759,6 +1783,10 @@ export function useChat({
     /** Where a refused message goes back to: the composer. */
     setRefusalHandler,
     interrupt,
+    /** Whether the server says the run behind `interrupt` ended by pausing on
+     *  it, so that it may be answered without the user; null while that is
+     *  open. */
+    pauseConfirmed,
     sendMessage,
     abortRun,
     resumeInterrupt,

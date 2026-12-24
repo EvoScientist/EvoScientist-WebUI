@@ -704,6 +704,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       runSettled,
       isThreadLoading,
       interrupt,
+      pauseConfirmed,
       sendMessage,
       abortRun,
       resumeInterrupt,
@@ -2177,9 +2178,10 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
     });
     useAutoApproveInterrupt({
       autoApprove,
-      // Nothing is approved for a thread that can't run here; the interrupt
-      // is not marked handled either, so it fires once the thread can.
-      interrupt: canSend ? interrupt : undefined,
+      // Nothing is approved for a thread that can't run here, nor before the
+      // server says the run paused (a stopped run's approval stays pending);
+      // the interrupt is not marked handled either, so it fires once both hold.
+      interrupt: canSend && pauseConfirmed ? interrupt : undefined,
       resumeInterrupt,
       isLoading,
       resetKey: threadId,
@@ -2229,6 +2231,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
     // own — the cards stay collapsed instead of flashing open for a moment.
     const approvalAutoResolves =
       actionRequests.length > 0 &&
+      pauseConfirmed !== false &&
       (approvalPolicy.checking ||
         resolveApprovalDecisions(
           actionRequests as Parameters<typeof resolveApprovalDecisions>[0],
@@ -2783,7 +2786,12 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                     onResume={resumeToolApproval}
                     // Deciding by hand while the deployment is still being
                     // asked would race the decision it is about to return.
-                    isLoading={isLoading || approvalPolicy.checking || !canSend}
+                    isLoading={
+                      isLoading ||
+                      approvalPolicy.checking ||
+                      (approvalAutoResolves && !pauseConfirmed) ||
+                      !canSend
+                    }
                   />
                 )}
                 {askUserQuestions && interruptsShown && (
