@@ -166,9 +166,12 @@ export class MockStreamStore<
     cb?.(error);
   }
 
-  emitCreated(): void {
-    const cb = this.lastOptions?.onCreated as (() => void) | undefined;
-    cb?.();
+  /** The backend made a submitted run (the SDK reports no joined one). */
+  emitCreated(run = { run_id: "run-1", thread_id: "t-1" }): void {
+    const cb = this.lastOptions?.onCreated as
+      | ((r: { run_id: string; thread_id: string }) => void)
+      | undefined;
+    cb?.(run);
   }
 
   emitFinish(): void {
