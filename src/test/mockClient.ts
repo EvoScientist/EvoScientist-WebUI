@@ -1,13 +1,16 @@
 // A stand-in for the `@langchain/langgraph-sdk` Client. useChat only reaches
-// into `client.threads.get`, `client.threads.getState`, and
-// `client.threads.updateState`, so we only mirror those. Everything else on
-// the real Client is left off — a test that hits an unmocked method will
-// throw with an obvious error rather than silently drift.
+// into `client.threads.get`, `client.threads.getState`,
+// `client.threads.updateState` and `client.runs.list`, so we only mirror
+// those. Everything else on the real Client is left off — a test that hits an
+// unmocked method will throw with an obvious error rather than silently drift.
 
 import { vi } from "vitest";
 import type { Message } from "@langchain/langgraph-sdk";
 
 export interface MockThreadState {
+  /** The run that wrote it; none after an update by hand. */
+  metadata?: { run_id?: string };
+  created_at?: string;
   next?: unknown[];
   tasks?: Array<{ interrupts?: unknown[]; error?: unknown; result?: unknown }>;
   values?: { messages?: Message[]; [key: string]: unknown };
@@ -20,9 +23,18 @@ export interface MockThreadRecord {
   values?: { messages?: Message[] };
 }
 
+export interface MockRun {
+  run_id: string;
+  status: string;
+  updated_at?: string;
+  /** What it was sent; null when it answers an approval. */
+  kwargs?: { input: unknown };
+}
+
 export class MockClient {
   private records = new Map<string, MockThreadRecord>();
   private states = new Map<string, MockThreadState>();
+  private runLists = new Map<string, MockRun[]>();
 
   setThreadRecord(id: string, record: MockThreadRecord): void {
     this.records.set(id, record);
@@ -32,20 +44,33 @@ export class MockClient {
     this.states.set(id, state);
   }
 
+  /** The thread's runs, newest first. */
+  setRuns(id: string, ...runs: MockRun[]): void {
+    this.runLists.set(id, runs);
+  }
+
   threads = {
     get: vi.fn(async (id: string): Promise<MockThreadRecord> => {
       return this.records.get(id) ?? {};
     }),
-    getState: vi.fn(async (id: string): Promise<MockThreadState> => {
-      return (
-        this.states.get(id) ?? {
-          next: [],
-          tasks: [],
-          values: { messages: [] },
-        }
-      );
-    }),
-    updateState: vi.fn(async () => {}),
+    getState: vi.fn(
+      async (
+        id: string,
+        _checkpoint?: undefined,
+        _options?: { signal?: AbortSignal }
+      ): Promise<MockThreadState> => {
+        return (
+          this.states.get(id) ?? {
+            next: [],
+            tasks: [],
+            values: { messages: [] },
+          }
+        );
+      }
+    ),
+    updateState: vi.fn(
+      async (_id: string, _options: { signal?: AbortSignal }) => {}
+    ),
     patch: vi.fn(async () => {}),
     delete: vi.fn(async () => {}),
   };
@@ -60,11 +85,14 @@ export class MockClient {
     }),
   };
 
-  // useChat wraps these for useStream (src/lib/nestedRuns.ts); the mocked
-  // useStream never calls them.
+  // useChat wraps stream and joinStream for useStream (src/lib/nestedRuns.ts);
+  // the mocked useStream never calls them.
   runs = {
     stream: vi.fn(),
     joinStream: vi.fn(),
+    list: vi.fn(
+      async (id: string): Promise<MockRun[]> => this.runLists.get(id) ?? []
+    ),
   };
 }
 

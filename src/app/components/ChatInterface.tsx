@@ -704,6 +704,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       runSettled,
       isThreadLoading,
       interrupt,
+      pauseConfirmed,
       sendMessage,
       abortRun,
       resumeInterrupt,
@@ -2177,9 +2178,10 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
     });
     useAutoApproveInterrupt({
       autoApprove,
-      // Nothing is approved for a thread that can't run here; the interrupt
-      // is not marked handled either, so it fires once the thread can.
-      interrupt: canSend ? interrupt : undefined,
+      // Nothing is approved for a thread that can't run here, nor before the
+      // server says the run paused (a stopped run's approval stays pending);
+      // the interrupt is not marked handled either, so it fires once both hold.
+      interrupt: canSend && pauseConfirmed ? interrupt : undefined,
       resumeInterrupt,
       isLoading,
       resetKey: threadId,
@@ -2229,12 +2231,20 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
     // own — the cards stay collapsed instead of flashing open for a moment.
     const approvalAutoResolves =
       actionRequests.length > 0 &&
+      pauseConfirmed !== false &&
       (approvalPolicy.checking ||
         resolveApprovalDecisions(
           actionRequests as Parameters<typeof resolveApprovalDecisions>[0],
           approvalPolicy.decisions,
           autoApprove
         ) !== null);
+    // Deciding by hand while the server or the deployment is still being asked
+    // would race the decision that is about to be made.
+    const approvalsWait =
+      isLoading ||
+      !canSend ||
+      approvalPolicy.checking ||
+      (approvalAutoResolves && !pauseConfirmed);
 
     const resumeToolApproval = useCallback(
       (value: any): boolean =>
@@ -2704,7 +2714,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                         defaultCollapsed={collapseAgentActions}
                         isAtBottom={isAtBottom}
                         lastMessageId={lastMessageId}
-                        isLoading={isLoading || !canSend}
+                        isLoading={approvalsWait}
                         actionRequests={
                           interruptsShown ? inlineActionRequests : []
                         }
@@ -2743,7 +2753,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                       <ChatMessage
                         message={data.message}
                         toolCalls={data.toolCalls}
-                        isLoading={isLoading || !canSend}
+                        isLoading={approvalsWait}
                         isStreaming={isLoading && isLastMessage && isAssistant}
                         actionRequests={
                           isLastMessage && interruptsShown
@@ -2781,9 +2791,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                     requestedBy={subAgentRequester}
                     interruptKey={interruptId}
                     onResume={resumeToolApproval}
-                    // Deciding by hand while the deployment is still being
-                    // asked would race the decision it is about to return.
-                    isLoading={isLoading || approvalPolicy.checking || !canSend}
+                    isLoading={approvalsWait}
                   />
                 )}
                 {askUserQuestions && interruptsShown && (

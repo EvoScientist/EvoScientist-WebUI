@@ -947,8 +947,33 @@ describe("ChatInterface composition", () => {
     });
   });
 
+  /** Thread t-1 waits for an approval of `command`, on the server and on the
+   *  stream; its latest run ended with `runStatus`. */
+  const waitForApproval = (
+    command: string,
+    runStatus: string,
+    call = aiToolCallTurn("execute", { command }, "t1")
+  ) => {
+    const client = getActiveMockClient();
+    const messages = [humanTurn("go"), call];
+    const interrupt = executeInterrupt(command);
+    client.setThreadState("t-1", {
+      metadata: { run_id: "run-1" },
+      next: ["tools"],
+      tasks: [{ interrupts: [interrupt] }],
+      values: { messages },
+    });
+    client.setThreadRecord("t-1", { status: "interrupted" });
+    client.setRuns("t-1", { run_id: "run-1", status: runStatus });
+    act(() => {
+      stream.setMessages(messages);
+      stream.setInterrupt(interrupt);
+    });
+  };
+
   it("resumes with the deployment's approval policy while auto-approve is off, without opening a card", async () => {
     resetApprovalPolicySupport();
+    mockThreadId = "t-1";
     mockDeployment = { deploymentUrl: "http://127.0.0.1:6174", apiKey: "" };
     const fetchMock = vi.fn(
       async (_url: string) =>
@@ -959,13 +984,7 @@ describe("ChatInterface composition", () => {
     vi.stubGlobal("fetch", fetchMock);
     try {
       renderChatInterface();
-      act(() => {
-        stream.setMessages([
-          humanTurn("status?"),
-          aiToolCallTurn("execute", { command: "git status" }, "t1"),
-        ]);
-        stream.setInterrupt(executeInterrupt("git status"));
-      });
+      waitForApproval("git status", "success");
 
       // Asked, not decided yet: the card stays quiet instead of flashing.
       expect(
@@ -989,40 +1008,219 @@ describe("ChatInterface composition", () => {
       ).toBe(true);
     } finally {
       vi.unstubAllGlobals();
+      mockThreadId = null;
       mockDeployment = { deploymentUrl: null, apiKey: "" };
     }
   });
 
+  // The server lists an approval as pending after a stop too: only how its run
+  // ended tells whether it still waits for an answer.
+  describe("with auto-approve on", () => {
+    /** Sends "go", queues `followUps` behind it, and lets the run end with
+     *  `runStatus` and an approval pending, for `call`. Resolves with the
+     *  composer. */
+    const runToApproval = async (
+      runStatus: string,
+      { followUps = [], call }: { followUps?: string[]; call?: Message } = {}
+    ) => {
+      const { container } = renderChatInterface();
+      const composer = container.querySelector("textarea")!;
+      await answers();
+      expect(composer.disabled).toBe(false);
+      const enter = (text: string) => {
+        fireEvent.change(composer, { target: { value: text } });
+        fireEvent.keyDown(composer, { key: "Enter" });
+      };
+      enter("go");
+      act(() => stream.setLoading(true));
+      followUps.forEach(enter);
+      waitForApproval("ls", runStatus, call);
+      act(() => stream.setLoading(false));
+      return composer;
+    };
+    /** Lets the server answer. */
+    const answers = () => act(async () => {});
+    const sentAfterGo = () => stream.getSubmitCalls().slice(1);
+    const group = () =>
+      getLastProps<{
+        approvalAutoResolves: boolean;
+        actionRequests: unknown[];
+      }>("ActionGroup");
+
+    beforeEach(() => {
+      mockThreadId = "t-1";
+      setThreadAutoApprove("t-1", true);
+    });
+
+    afterEach(() => {
+      vi.useRealTimers();
+      mockThreadId = null;
+      setThreadAutoApprove("t-1", false);
+    });
+
+    it("approves once the server says the run paused, with no card meanwhile", async () => {
+      await runToApproval("success");
+      expect(sentAfterGo()).toHaveLength(0);
+      expect(group()?.actionRequests).toHaveLength(1);
+      expect(group()?.approvalAutoResolves).toBe(true);
+
+      await answers();
+      expect(sentAfterGo()).toHaveLength(1);
+      expect(sentAfterGo()[0].options).toMatchObject({
+        command: { resume: { "int-1": { decisions: [{ type: "approve" }] } } },
+      });
+    });
+
+    it("approves nothing of a stopped run, and frees the composer", async () => {
+      const composer = await runToApproval("interrupted");
+      expect(composer.disabled).toBe(true);
+
+      await answers();
+      expect(composer.disabled).toBe(false);
+      expect(group()?.actionRequests).toEqual([]);
+      expect(sentAfterGo()).toHaveLength(0);
+    });
+
+    it("asks for a click when the run failed", async () => {
+      const composer = await runToApproval("error");
+      await answers();
+      expect(group()?.approvalAutoResolves).toBe(false);
+      expect(composer.disabled).toBe(true);
+      expect(sentAfterGo()).toHaveLength(0);
+    });
+
+    it("offers no button on a sub-agent's card before the server has answered", async () => {
+      const call = aiToolCallTurn("task", { subagent_type: "code-agent" });
+      await runToApproval("error", { call });
+      expect(screen.getByText("Approval requested by code-agent")).toBeTruthy();
+      expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+
+      await answers();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+    });
+
+    it.each([
+      ["ActionGroup", ""],
+      ["ChatMessage", "Listing the files."],
+    ])(
+      "lets the card in a %s wait for the server too",
+      async (card, content) => {
+        const call = aiToolCallTurn("execute", { command: "ls" }, "t1");
+        await runToApproval("error", { call: { ...call, content } as Message });
+        const inline = () =>
+          getLastProps<{ isLoading: boolean; actionRequests: unknown[] }>(card);
+        expect(inline()?.actionRequests).toHaveLength(1);
+        expect(inline()?.isLoading).toBe(true);
+
+        await answers();
+        expect(inline()?.actionRequests).toHaveLength(1);
+        expect(inline()?.isLoading).toBe(false);
+      }
+    );
+
+    it("offers no button while the run still works, and approves once it has paused", async () => {
+      vi.useFakeTimers();
+      const later = () =>
+        act(async () => {
+          await vi.advanceTimersByTimeAsync(10_000);
+        });
+      const call = aiToolCallTurn("task", { subagent_type: "code-agent" });
+      await runToApproval("running", { call });
+      await later();
+      // A click could be overruled by the automatic answer on its way.
+      expect(screen.queryByRole("button", { name: "Approve" })).toBeNull();
+      expect(sentAfterGo()).toHaveLength(0);
+
+      waitForApproval("ls", "success", call);
+      await later();
+      expect(sentAfterGo()).toHaveLength(1);
+    });
+
+    it("offers the button again when the automatic answer got lost", async () => {
+      const call = aiToolCallTurn("task", { subagent_type: "code-agent" });
+      await runToApproval("success", { call });
+      await answers();
+      expect(sentAfterGo()).toHaveLength(1);
+      act(() => stream.setLoading(true));
+      act(() => stream.setLoading(false));
+
+      await answers();
+      expect(screen.getByRole("button", { name: "Approve" })).toBeTruthy();
+      expect(sentAfterGo()).toHaveLength(1);
+    });
+
+    it("holds a queued message until the server says the run was stopped", async () => {
+      let answer!: () => void;
+      const { list } = getActiveMockClient().runs;
+      const read = list.getMockImplementation()!;
+      list.mockImplementation(async (id) => {
+        await new Promise<void>((resolve) => (answer = resolve));
+        return read(id);
+      });
+      await runToApproval("interrupted", { followUps: ["next"] });
+      await answers();
+      expect(screen.getByLabelText("Queued messages")).toBeTruthy();
+      expect(sentAfterGo()).toHaveLength(0);
+
+      await act(async () => answer());
+      expect(sentAfterGo()).toHaveLength(1);
+      expect(sentAfterGo()[0].values).toMatchObject({
+        messages: [{ type: "human", content: "next" }],
+      });
+    });
+  });
+
   it("hands the decision to the user when the deployment defers and auto-approve is off", async () => {
     resetApprovalPolicySupport();
+    mockThreadId = "t-1";
     mockDeployment = { deploymentUrl: "http://127.0.0.1:6174", apiKey: "" };
+    let defer!: () => void;
+    const asked = new Promise<void>((resolve) => (defer = resolve));
     vi.stubGlobal(
       "fetch",
-      vi.fn(
-        async () =>
-          new Response(JSON.stringify({ decisions: null }), { status: 200 })
-      )
+      vi.fn(async (url: string) => {
+        if (String(url).endsWith("/api/policy")) await asked;
+        return new Response(JSON.stringify({ decisions: null }));
+      })
     );
+    const group = () => getLastProps("ActionGroup");
     try {
       renderChatInterface();
-      act(() => {
-        stream.setMessages([
-          humanTurn("run ls"),
-          aiToolCallTurn("execute", { command: "ls" }, "t1"),
-        ]);
-        stream.setInterrupt(executeInterrupt("ls"));
+      waitForApproval("ls", "success");
+      await act(async () => {});
+      expect(group()).toMatchObject({
+        approvalAutoResolves: true,
+        isLoading: true,
       });
+
+      defer();
       await waitFor(() =>
-        expect(
-          getLastProps<{ approvalAutoResolves: boolean }>("ActionGroup")
-            ?.approvalAutoResolves
-        ).toBe(false)
+        expect(group()).toMatchObject({
+          approvalAutoResolves: false,
+          isLoading: false,
+        })
       );
       expect(stream.getSubmitCalls()).toHaveLength(0);
     } finally {
       vi.unstubAllGlobals();
+      mockThreadId = null;
       mockDeployment = { deploymentUrl: null, apiKey: "" };
     }
+  });
+
+  it("lets an approval wait while the run streams or its project can't take it", () => {
+    const loading = () =>
+      getLastProps<{ isLoading: boolean }>("ActionGroup")?.isLoading;
+    const { rerender } = renderChatInterface();
+    act(() => stream.setLoading(true));
+    waitForApproval("ls", "running");
+    expect(loading()).toBe(true);
+    act(() => stream.setLoading(false));
+    expect(loading()).toBe(false);
+
+    const projects = { ...mockProjects(), refreshing: true };
+    rerender(chatInterfaceTree({ projects }));
+    expect(loading()).toBe(true);
   });
 
   it("asks the deployment the provider is connected to, not a stored one", async () => {
