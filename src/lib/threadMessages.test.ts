@@ -10,9 +10,8 @@ describe("pickThreadMessages", () => {
     expect(pickThreadMessages("junk", 42)).toBeNull();
   });
 
-  // `/state` is always the root conversation; the bare record is the latest
-  // checkpoint of any namespace. While a goal's review waits, that is the
-  // goal drafter's run, with the root conversation still empty.
+  // While a goal's review waits, the record can be the goal drafter's run, with
+  // the root conversation still empty.
   it("keeps an empty root conversation over another namespace's record", () => {
     const record = [msg("drafter-prompt", "human"), msg("drafter-reply")];
     expect(pickThreadMessages([], record)).toEqual([]);
@@ -34,6 +33,12 @@ describe("pickThreadMessages", () => {
     const state = [msg("m3"), msg("m4")];
     const record = [msg("m1"), msg("m2"), msg("m3"), msg("m4")];
     expect(pickThreadMessages(state, record)).toEqual(record);
+  });
+
+  it("keeps the state when the record is behind it", () => {
+    const record = [msg("root-1", "human"), msg("root-2")];
+    const state = [...record, msg("done", "tool")];
+    expect(pickThreadMessages(state, record)).toEqual(state);
   });
 
   it("falls back to state when the record is from a different namespace (sub-agent slice)", () => {
