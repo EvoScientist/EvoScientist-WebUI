@@ -1,9 +1,10 @@
 import type { Message } from "@langchain/langgraph-sdk";
 
-// `/state` is always the root conversation, while a bare `GET /threads/{id}`
-// holds the latest checkpoint of any namespace: a task sub-agent's, or the
-// goal drafter's or the rubric grader's while one runs or a goal's review
-// waits. The record counts only when it holds the root's first message.
+// `/state` is the root conversation as it is now. A bare `GET /threads/{id}` is
+// what the server's last run left: it can lack the results of an unfinished
+// step and the turns made in the terminal, or hold a nested run's messages
+// instead (a sub-agent's, the goal drafter's, the rubric grader's). So the
+// record counts only when it holds the root's first message and is longer.
 export function pickThreadMessages(
   stateMessages: unknown,
   recordMessages: unknown
@@ -20,5 +21,7 @@ export function pickThreadMessages(
   if (state.length === 0 || !record || record.length === 0) return state;
   const anchor = state[0]?.id;
   if (!anchor) return record;
-  return record.some((m) => m.id === anchor) ? record : state;
+  return record.length > state.length && record.some((m) => m.id === anchor)
+    ? record
+    : state;
 }
