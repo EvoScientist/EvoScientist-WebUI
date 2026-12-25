@@ -1,8 +1,7 @@
-// A stand-in for the `@langchain/langgraph-sdk` Client. useChat only reaches
-// into `client.threads.get`, `client.threads.getState`,
-// `client.threads.updateState` and `client.runs.list`, so we only mirror
-// those. Everything else on the real Client is left off — a test that hits an
-// unmocked method will throw with an obvious error rather than silently drift.
+// A stand-in for the `@langchain/langgraph-sdk` Client, with the methods that
+// useChat calls. Everything else on the real Client is left off — a test that
+// hits an unmocked method will throw with an obvious error rather than silently
+// drift.
 
 import { vi } from "vitest";
 import type { Message } from "@langchain/langgraph-sdk";
@@ -91,8 +90,12 @@ export class MockClient {
     stream: vi.fn(),
     joinStream: vi.fn(),
     list: vi.fn(
-      async (id: string): Promise<MockRun[]> => this.runLists.get(id) ?? []
+      async (id: string, options?: { status?: string }): Promise<MockRun[]> =>
+        (this.runLists.get(id) ?? []).filter(
+          ({ status }) => !options?.status || options.status === status
+        )
     ),
+    cancel: vi.fn(async (_thread: string, _run: string) => {}),
   };
 }
 
