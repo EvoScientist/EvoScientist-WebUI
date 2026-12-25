@@ -137,6 +137,7 @@ import {
   getLastProps,
   resetComponentSpy,
 } from "@/test/mocks/chatInterfaceStubs";
+import type { ComposerFold } from "@/app/components/ChatInterface";
 import type { MainChatReporter } from "@/lib/asyncAgents";
 
 const WITH_GOAL = {
@@ -365,9 +366,8 @@ describe("/goal in the composer", () => {
         { threadValues: goalValues("active") }
       );
       const chip = () =>
-        container
-          .querySelector("form")!
-          .querySelector('[data-slot="composer-chip"]')?.textContent;
+        container.querySelector('.mobile-composer [data-slot="composer-chip"]')
+          ?.textContent;
       const enter = (text: string) => {
         fireEvent.change(textarea, { target: { value: text } });
         fireEvent.keyDown(textarea, { key: "Enter" });
@@ -599,9 +599,7 @@ describe("/goal in the composer", () => {
     // does, and what is written goes out as the goal request.
     // The composer's own chip (a queued message's is in its row).
     const chipOf = (container: HTMLElement) =>
-      container
-        .querySelector("form")!
-        .querySelector('[data-slot="composer-chip"]');
+      container.querySelector('.mobile-composer [data-slot="composer-chip"]');
     const write = (textarea: HTMLTextAreaElement, text: string) =>
       fireEvent.change(textarea, { target: { value: text } });
 
@@ -808,28 +806,24 @@ describe("/goal in the composer", () => {
       expect(submits()).toHaveLength(0);
     });
 
-    // Review focus 2: text put back from outside (W02's hand-back here)
-    // that no longer starts with the mode's words ends the mode.
+    // Review focus 2: text put back from outside (Edit on an earlier message
+    // here) that no longer starts with the mode's words ends the mode.
     it("leaves goal mode when outside text replaces the composer's", async () => {
-      const { container, textarea, type } = await mount(
+      const { container, textarea } = await mount(
         {},
-        { threadValues: { messages: [] } }
+        { threadValues: { messages: goalValues("active").messages } }
       );
-      type("hello");
-      const sent = submits()[0].values as { messages: Message[] };
-      act(() => {
-        stream.setMessages([...sent.messages]);
-      });
       await openGoalPage(textarea);
       fireEvent.keyDown(textarea, { key: "Enter" });
       write(textarea, "write x");
+      expect(chipOf(container)?.textContent).toBe("Goal");
       act(() => {
-        stream.emitError(
-          new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
-        );
+        getLastProps<{ onEditMessage: (text: string) => void }>(
+          "ChatMessage"
+        )!.onEditMessage("earlier");
       });
       expect(chipOf(container)).toBeNull();
-      expect(textarea.value).toBe("hello\n\n/goal write x");
+      expect(textarea.value).toBe("earlier");
       expect(screen.getByRole("button", { name: "Send message" })).toBeTruthy();
     });
 
@@ -854,30 +848,32 @@ describe("/goal in the composer", () => {
     // Agent #8 (checkpoint B): goal mode with nothing written is an empty
     // draft to a hand-back ("hello\n\n/goal" showed a /goal the user never
     // saw as text).
-    it("takes goal mode with nothing written as an empty draft for a hand-back", async () => {
-      const { container, textarea, type } = await mount(
-        {},
-        { threadValues: { messages: [] } }
-      );
-      type("hello");
-      const sent = submits()[0].values as { messages: Message[] };
-      act(() => {
-        stream.setMessages([...sent.messages]);
-      });
-      await openGoalPage(textarea);
-      fireEvent.keyDown(textarea, { key: "Enter" });
-      expect(chipOf(container)?.textContent).toBe("Goal");
-      act(() => {
-        stream.emitError(
-          new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
+    it.each(["hello", "/goal write x"])(
+      "takes goal mode with nothing written as an empty draft when %j comes back",
+      async (text) => {
+        const { container, textarea, type } = await mount(
+          {},
+          { threadValues: { messages: [] } }
         );
-      });
-      expect(textarea.value).toBe("hello");
-      expect(chipOf(container)).toBeNull();
-    });
+        type(text);
+        act(() => {
+          stream.setMessages([...(submits()[0].values?.messages ?? [])]);
+        });
+        await openGoalPage(textarea);
+        fireEvent.keyDown(textarea, { key: "Enter" });
+        expect(chipOf(container)?.textContent).toBe("Goal");
+        act(() => {
+          stream.emitError(
+            new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
+          );
+        });
+        expect(textarea.value).toBe(text);
+        expect(chipOf(container)).toBeNull();
+      }
+    );
 
     // Agent, confirm round B (R2, T3): a hand-back that leaves goal mode's
-    // text as it was (but trimmed) keeps the mode; a trailing space ended it.
+    // text as it was keeps the mode; a trailing space ended it.
     it("keeps goal mode when a hand-back leaves its text as it was", async () => {
       const { container, textarea, type } = await mount(
         {},
@@ -897,7 +893,7 @@ describe("/goal in the composer", () => {
         );
       });
       expect(chipOf(container)?.textContent).toBe("Goal");
-      expect(textarea.value).toBe("write y");
+      expect(textarea.value).toBe("write y ");
       expect(notSent()).toContain("/goal write x");
     });
 
@@ -1183,7 +1179,7 @@ describe("/goal in the composer", () => {
       stream.setLoading(false);
     });
     // One notice for the fold, the commands in their order, each on its own.
-    await waitFor(() => expect(notSent()).toEqual(["2 commands"]));
+    await waitFor(() => expect(notSent()).toEqual(["2 messages"]));
     const { container } = showNotSent();
     expect(
       Array.from(container.querySelectorAll("li")).map(
@@ -1308,23 +1304,83 @@ describe("/goal in the composer", () => {
     expect(container.textContent).toContain("Attached: a.txt");
   });
 
-  // The backend refusing a goal request's run (W02's fold): the /goal text
-  // comes back only to an empty composer.
-  it("keeps the draft when a refused goal request comes back", async () => {
+  // The backend refusing a goal request's run (W02's fold), or Stop before it
+  // is carried out: the /goal text comes back only to an empty composer.
+  it.each([
+    [
+      "refused",
+      () =>
+        stream.emitError(
+          new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
+        ),
+    ],
+    [
+      "stopped",
+      () =>
+        fireEvent.click(
+          screen.getByRole("button", { name: "Stop generating" })
+        ),
+    ],
+  ])("keeps the draft when a %s goal request comes back", async (_how, end) => {
     const { textarea, type } = await mount(
       {},
       { threadValues: goalValues("active") }
     );
     type("/goal pause");
     expect(submits()).toHaveLength(1);
+    act(() => stream.setLoading(true));
     fireEvent.change(textarea, { target: { value: "next thing" } });
-    act(() => {
-      stream.emitError(
-        new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
-      );
-    });
+    act(end);
+    act(() => stream.setLoading(false));
+    await waitFor(() => expect(notSent()).toContain("/goal pause"));
     expect(textarea.value).toBe("next thing");
-    expect(notSent()).toContain("/goal pause");
+  });
+
+  it("keeps a goal request off the message that comes back with it", async () => {
+    const { textarea, type } = await mount(
+      {},
+      { threadValues: goalValues("active") }
+    );
+    for (const text of ["first", "/goal pause"]) {
+      type(text);
+      act(() => stream.setLoading(true));
+      fireEvent.click(screen.getByRole("button", { name: "Stop generating" }));
+      act(() => stream.setLoading(false));
+    }
+    await waitFor(() => expect(notSent()).toContain("/goal pause"));
+    expect(textarea.value).toBe("first");
+  });
+
+  // A /word counts only at the start: with a message put ahead of it, Enter
+  // would send it all as that message. A half-typed one counts too.
+  it.each(["/goal tidy up", "/go", "/a-skill look"])(
+    "leaves %j in the composer when a stopped message comes back",
+    async (draft) => {
+      const { textarea, type } = await mount(
+        {},
+        { threadValues: goalValues("active") }
+      );
+      type("hi");
+      act(() => stream.setLoading(true));
+      fireEvent.click(screen.getByRole("button", { name: "Stop generating" }));
+      fireEvent.change(textarea, { target: { value: draft } });
+      act(() => stream.setLoading(false));
+      await waitFor(() => expect(notSent()).toEqual(["hi"]));
+      expect(textarea.value).toBe(draft);
+    }
+  );
+
+  it("keeps a refused queued command when a stopped message comes back with it", async () => {
+    const { textarea, type } = await mount();
+    type("hi");
+    act(() => stream.setLoading(true));
+    // There is no goal to amend.
+    type("/goal amend x");
+    // The new chat has no thread yet.
+    fireEvent.click(screen.getByRole("button", { name: "Stop generating" }));
+    act(() => stream.setLoading(false));
+    expect(textarea.value).toBe("/goal amend x");
+    expect(notSent()).toEqual(["hi"]);
   });
 
   // Only what would go out as a goal now is a command: on a backend without
@@ -1516,7 +1572,7 @@ describe("/goal in the composer", () => {
     act(() => {
       stream.setLoading(false);
     });
-    await waitFor(() => expect(notSent()).toEqual(["2 commands"]));
+    await waitFor(() => expect(notSent()).toEqual(["2 messages"]));
     showNotSent();
     await act(async () => {
       fireEvent.click(
@@ -1566,7 +1622,7 @@ describe("/goal in the composer", () => {
     act(() => {
       stream.setLoading(false);
     });
-    await waitFor(() => expect(notSent()).toEqual(["2 commands"]));
+    await waitFor(() => expect(notSent()).toEqual(["2 messages"]));
     const { container } = showNotSent();
     expect(
       Array.from(container.querySelectorAll("li button")).map((b) =>
@@ -1657,6 +1713,29 @@ describe("/goal in the composer", () => {
     );
   });
 
+  it("says a refused message is back when a goal request queued after it isn't", async () => {
+    const { textarea, type } = await mount(
+      {},
+      { threadValues: goalValues("active") }
+    );
+    type("first");
+    act(() => stream.setLoading(true));
+    type("/goal pause");
+    act(() => {
+      stream.emitError(
+        new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
+      );
+      stream.setLoading(false);
+    });
+    expect(textarea.value).toBe("first");
+    expect(notSent()).toContain("/goal pause");
+    await waitFor(() =>
+      expect(toast.error).toHaveBeenCalledWith(
+        expect.stringContaining("back in the composer")
+      )
+    );
+  });
+
   // A gone thread's unsent message and composer go to a new chat: a /goal
   // command there must not be glued onto the rest either.
   it("folds a gone thread's composer for a new chat without gluing commands", async () => {
@@ -1687,7 +1766,30 @@ describe("/goal in the composer", () => {
     });
     expect(fold?.text).toBe("check the logs\n\nmy draft");
     expect(fold?.unsentBack).toBe(false);
-    expect(notSent()).toEqual(["2 commands"]);
+    expect(notSent()).toEqual(["2 messages"]);
+  });
+
+  it("leaves a draft that starts with a /word as it is there, files and all", async () => {
+    let getSnapshot: ((unsent?: string | null) => ComposerFold) | null = null;
+    const draft = {
+      text: "/a-skill look",
+      files: [
+        {
+          name: "a.txt",
+          path: "/a.txt",
+          size: 1,
+          project: projectHandle(TEST_PROJECT),
+        },
+      ],
+    };
+    await mount({
+      draftSeed: draft,
+      onComposerSnapshotReady: (fn) => {
+        getSnapshot = fn;
+      },
+    });
+    expect(getSnapshot!("hi")).toEqual({ ...draft, unsentBack: false });
+    expect(notSent()).toEqual(["hi"]);
   });
 
   // A gone scheduled task's thread seeds a new chat on the chat graph,

@@ -9,8 +9,8 @@
 // after the user hit Stop.
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
-import { act, waitFor } from "@testing-library/react";
-import type { Message } from "@langchain/langgraph-sdk";
+import { act, cleanup, waitFor } from "@testing-library/react";
+import { Client, type Message } from "@langchain/langgraph-sdk";
 import {
   MockStreamStore,
   clearMockStreamStore,
@@ -22,6 +22,7 @@ import {
   clearMockClient,
   getActiveMockClient,
   installMockClient,
+  type MockThreadState,
 } from "@/test/mockClient";
 
 vi.mock("@langchain/langgraph-sdk/react", async (importOriginal) => {
@@ -51,7 +52,7 @@ vi.mock("sonner", () => ({
   toast: { error: vi.fn(), success: vi.fn(), info: vi.fn() },
 }));
 
-import { renderChat } from "@/test/renderChat";
+import { renderChat, type ChatContextValue } from "@/test/renderChat";
 
 const serverMessages = [
   { id: "h1", type: "human", content: "run it" },
@@ -89,6 +90,7 @@ describe("recovery poll", () => {
   });
 
   afterEach(() => {
+    vi.useRealTimers();
     clearMockStreamStore();
     clearMockClient();
   });
@@ -182,6 +184,47 @@ describe("recovery poll", () => {
     await new Promise((resolve) => setTimeout(resolve, 1300));
     expect(client.threads.getState.mock.calls.length).toBe(settled);
     expect(result.current.interrupt).toBeUndefined();
+  });
+
+  // Any other failed read the SDK makes four more times, holding one of its four
+  // connections for 15 to 30 s.
+  it.each([
+    ["a message is sent", (chat: ChatContextValue) => chat.sendMessage("next")],
+    ["a run is joined", () => stream.setLoading(true)],
+    [
+      "a run is joined after a Stop",
+      (chat: ChatContextValue) => {
+        chat.abortRun();
+        stream.setLoading(true);
+      },
+    ],
+    ["the chat is left", () => cleanup()],
+  ])("gives a read up for good when %s", async (_when, next) => {
+    vi.useFakeTimers();
+    const fetch = vi.fn(
+      (_url: unknown, { signal }: RequestInit = {}) =>
+        new Promise<Response>((_, reject) => {
+          // jsdom's DOMException isn't an Error, as a browser's is.
+          const giveUp = () => reject(new Error(signal!.reason.message));
+          if (signal!.aborted) giveUp();
+          signal!.onabort = giveUp;
+        })
+    );
+    const { threads } = new Client({
+      apiUrl: "http://backend.test",
+      callerOptions: { fetch },
+    });
+    getActiveMockClient().threads.getState.mockImplementationOnce(
+      (...args) => threads.getState(...args) as Promise<MockThreadState>
+    );
+    const { result } = renderChat({ connected: true });
+    await act(() => vi.advanceTimersByTimeAsync(0));
+    expect(fetch).toHaveBeenCalledTimes(1);
+
+    act(() => void next(result.current));
+    await act(() => vi.advanceTimersByTimeAsync(60_000));
+    expect(fetch.mock.calls[0][1]?.signal?.aborted).toBe(true);
+    expect(fetch).toHaveBeenCalledTimes(1);
   });
 
   it.each([

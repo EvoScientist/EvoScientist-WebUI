@@ -8,9 +8,9 @@ import React, {
   useId,
   useLayoutEffect,
   useMemo,
-  FormEvent,
   Fragment,
 } from "react";
+import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import {
   Square,
@@ -267,7 +267,7 @@ const OTHER_PROJECT_FILES_TEXT =
   "Files attached in another project can't be sent here. Remove them to send.";
 
 // Everything typed but not sent, in order: the queued messages, then the
-// draft, with their attachments once each.
+// draft as it stands (it may be half-typed), with their attachments once each.
 type ComposerItem = Pick<QueuedMessage, "text" | "files">;
 
 function unsentSnapshot(
@@ -276,8 +276,7 @@ function unsentSnapshot(
   attached: UploadedWorkspaceFile[]
 ): ComposerSnapshot {
   const text = [...queued.map((m) => m.text), draft]
-    .map((t) => t.trim())
-    .filter(Boolean)
+    .filter((t) => t.trim())
     .join("\n\n");
   const seen = new Set<string>();
   const files = [...queued.flatMap((m) => m.files), ...attached].filter(
@@ -293,15 +292,17 @@ function unsentSnapshot(
  *  of the draft, as unsentSnapshot folds them, but a /goal command only into
  *  an otherwise empty composer, alone: glued to more text, Enter would send
  *  it all as one goal. `isCommand` says what a text would go out as now (on
- *  a backend without goals "/goal …" is a message). The commands left out
- *  are `notSent`, each with its own files: on a draft they would go out
- *  with an unrelated message, so the notice names them instead. */
+ *  a backend without goals "/goal …" is a message). Nothing goes ahead of a
+ *  draft's own /word, which counts only at the start. What is left out is
+ *  `notSent`, each with its own files: on a draft they would go out with an
+ *  unrelated message, so the notice names them instead. */
 function foldBack(
   items: ComposerItem[],
   draft: string,
   attached: UploadedWorkspaceFile[],
   isCommand: (item: ComposerItem) => boolean
 ): ComposerSnapshot & { notSent: ComposerItem[] } {
+  if (mayPin(draft)) return { text: draft, files: attached, notSent: items };
   const commands = items.filter((m) => isCommand(m));
   const messages = items.filter((m) => !isCommand(m));
   const base = unsentSnapshot(messages, draft, attached);
@@ -368,7 +369,7 @@ function firstLineOf(text: string): string {
   return line.length > 80 ? `${line.slice(0, 79).join("")}…` : line.join("");
 }
 
-/** Copy for one left-out command: "Copied" shows on the button (a toast
+/** Copy for one left-out text: "Copied" shows on the button (a toast
  *  would cover the notice on a touch screen, where the stack doesn't open
  *  on hover) and is said once, by sonner's own live region: the toaster is
  *  polite and reads text that changes in a toast, so a status of our own
@@ -409,7 +410,7 @@ function CopyLeftOut({ text, name }: { text: string; name: string }) {
   );
 }
 
-/** The "Not sent" notice's commands: a list for VoiceOver (Safari drops it
+/** The "Not sent" notice's texts: a list for VoiceOver (Safari drops it
  *  without bullets). It scrolls past 10rem and is a Tab stop only while it
  *  does (Safari can't scroll it with the keyboard otherwise). Its focus
  *  outline is drawn 2px outside it: text scrolled to its edges would run
@@ -427,7 +428,7 @@ function NotSentList({
       ref={setEl}
       role="list"
       tabIndex={overflowing === false ? undefined : 0}
-      aria-label="Commands not sent"
+      aria-label="Messages not sent"
       className="m-0 mt-0.5 flex max-h-40 list-none flex-col gap-2 overflow-y-auto rounded-sm p-0 focus-visible:outline focus-visible:outline-2 focus-visible:outline-offset-2 focus-visible:outline-ring"
     >
       {items.map(({ text, files }, index) => (
@@ -460,16 +461,16 @@ function NotSentList({
   );
 }
 
-/** Commands that didn't go out and couldn't come back to the composer: one
+/** Texts that didn't go out and couldn't come back to the composer: one
  *  notice that stays until closed, listing them in order (it scrolls), each
- *  with its own Copy, since copied together they would read as one goal. */
+ *  with its own Copy, since commands copied together would read as one goal. */
 function sayNotSent(left: ComposerItem[]) {
   const items = left
     .map((m) => ({ text: m.text.trim(), files: m.files }))
     .filter((m) => m.text);
   if (items.length === 0) return;
   const name =
-    items.length > 1 ? `${items.length} commands` : firstLineOf(items[0].text);
+    items.length > 1 ? `${items.length} messages` : firstLineOf(items[0].text);
   toast.info(`Not sent: ${name}`, {
     duration: Infinity,
     description: <NotSentList items={items} />,
@@ -607,19 +608,14 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
         : input;
     const composerStateRef = useRef({ input: foldDraft, pendingFiles });
     composerStateRef.current = { input: foldDraft, pendingFiles };
-    // The last message sent, as typed: a refusal hands back only the text
-    // that went out, and the files it named come back with it from here.
-    const lastSentRef = useRef<{
-      item: ComposerItem;
-      formattedText: string;
-    } | null>(null);
-    const takeRefusedItem = useCallback((text: string): ComposerItem => {
-      const sent = lastSentRef.current;
-      lastSentRef.current = null;
-      return sent && sent.formattedText.trim() === text.trim()
-        ? sent.item
-        : { text, files: [] };
-    }, []);
+    // The messages sent with files, as typed, by the text that went out: only
+    // that is handed back, and the files it names come back from here.
+    const sentWithFilesRef = useRef(new Map<string, ComposerItem>());
+    const itemSentAs = useCallback(
+      (text: string): ComposerItem =>
+        sentWithFilesRef.current.get(text) ?? { text, files: [] },
+      []
+    );
     const onComposerSnapshotReadyRef = useRef(onComposerSnapshotReady);
     onComposerSnapshotReadyRef.current = onComposerSnapshotReady;
     useEffect(() => {
@@ -629,7 +625,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
         const { input: draft, pendingFiles: attached } =
           composerStateRef.current;
         const first: ComposerItem[] = unsent?.trim()
-          ? [takeRefusedItem(unsent)]
+          ? [itemSentAs(unsent)]
           : [];
         const back = foldBack(
           [...first, ...queuedMessagesRef.current],
@@ -647,7 +643,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       };
       onComposerSnapshotReadyRef.current?.(getSnapshot);
       return () => onComposerSnapshotReadyRef.current?.(null);
-    }, [takeRefusedItem]);
+    }, [itemSentAs]);
     const queueIdRef = useRef(0);
 
     const draggedQueuedMessageIdRef = useRef<number | null>(null);
@@ -858,39 +854,52 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
         if (command) return runGoalCommand(command, text);
         const formattedText = formatMessageWithFiles(text, files);
         if (!sendMessage(formattedText)) return "kept";
-        lastSentRef.current = { item: { text, files }, formattedText };
+        if (files.length > 0) {
+          sentWithFilesRef.current.set(formattedText, { text, files });
+        }
         return "sent";
       },
       [goalSupported, isOtherProjectFile, runGoalCommand, sendMessage]
     );
+    // Puts what didn't go out back in the composer (foldBack). Returns what
+    // only the notice has.
+    const backToComposer = useCallback((items: ComposerItem[]) => {
+      const { input: draft, pendingFiles: attached } = composerStateRef.current;
+      const { text, files, notSent } = foldBack(
+        items,
+        draft,
+        attached,
+        goalCommandFor(goalSupportedRef.current)
+      );
+      // Text brought back is text: goal mode ends with what it held.
+      if (text !== draft) {
+        setGoalMode(null);
+        setInput(text);
+      }
+      setPendingFiles(files);
+      // More may come back before this renders.
+      composerStateRef.current = { input: text, pendingFiles: files };
+      sayNotSent(notSent);
+      return notSent;
+    }, []);
     // A message the backend refused comes back to the composer at the moment
     // it is refused, followed by everything queued after it and then the
     // draft, and the queue is left empty: the fold the page makes for a
     // thread that is gone, here for the open one. Nothing goes out on its
-    // own, and the order holds.
+    // own, and the order holds. After a Stop the queue goes on, so only what
+    // was stopped comes back.
     useEffect(() => {
-      // True when the text came back to the composer.
-      setRefusalHandler((text) => {
-        const { input: draft, pendingFiles: attached } =
-          composerStateRef.current;
-        const refused = takeRefusedItem(text);
-        const back = foldBack(
-          [refused, ...queuedMessagesRef.current],
-          draft,
-          attached,
-          goalCommandFor(goalSupportedRef.current)
+      // True when the first text came back to the composer.
+      setRefusalHandler((texts, queueGoesOn) => {
+        const unsent = texts.map(itemSentAs);
+        const notSent = backToComposer(
+          queueGoesOn ? unsent : [...unsent, ...queuedMessagesRef.current]
         );
-        setQueuedMessages([]);
-        // Text brought back is text: goal mode ends with what it held (a
-        // draft only trimmed is the same text).
-        if (back.text !== draft.trim()) setGoalMode(null);
-        setInput(back.text);
-        setPendingFiles(back.files);
-        sayNotSent(back.notSent);
-        return !back.notSent.includes(refused);
+        if (!queueGoesOn) setQueuedMessages([]);
+        return !notSent.includes(unsent[0]);
       });
       return () => setRefusalHandler(null);
-    }, [setRefusalHandler, takeRefusedItem]);
+    }, [setRefusalHandler, itemSentAs, backToComposer]);
     // The docked file pane (inspector) shows this conversation's agent-state
     // files and re-reads open files when the agent may have written them.
     const filePane = useFilePane();
@@ -1247,26 +1256,9 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       setQueuedMessages(queuedMessages.slice(taken));
       // No run will release the latch when nothing went out.
       if (!sent) autoFireInFlightRef.current = false;
-      if (kept.length > 0) {
-        const { input: draft, pendingFiles: attached } =
-          composerStateRef.current;
-        const back = foldBack(
-          kept,
-          draft,
-          attached,
-          goalCommandFor(goalSupportedRef.current)
-        );
-        if (
-          back.text !== draft.trim() ||
-          back.files.length !== attached.length
-        ) {
-          if (back.text !== draft.trim()) setGoalMode(null);
-          setInput(back.text);
-          setPendingFiles(back.files);
-        }
-        sayNotSent(back.notSent);
-      }
+      if (kept.length > 0) backToComposer(kept);
     }, [
+      backToComposer,
       canSend,
       canRunNow,
       isLoading,
@@ -1330,9 +1322,8 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
 
       setAutoApproveState(getThreadAutoApprove(threadId));
       setAutoApproveDialogOpen(false);
-      // A new chat's first message stays its own when its thread is made.
-      if (previousThreadId !== null) lastSentRef.current = null;
-      setPendingFiles([]);
+      // What is attached in a new chat stays when its thread is made.
+      if (previousThreadId !== null) setPendingFiles([]);
       migrateAutoApproveForCreatedThreadRef.current = false;
       previousThreadIdRef.current = threadId;
     }, [threadId]);
@@ -1368,7 +1359,11 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
             ...file,
             project: uploadedTo,
           }));
-          setPendingFiles((currentFiles) => [...currentFiles, ...uploaded]);
+          // Flushed: a message that comes back before the new files show would
+          // drop them.
+          flushSync(() =>
+            setPendingFiles((currentFiles) => [...currentFiles, ...uploaded])
+          );
           toast.success(
             `${data.files.length} file${
               data.files.length === 1 ? "" : "s"
@@ -1489,13 +1484,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       // `queueIfBusy`: a held send let go joins the queue while a queued
       // message or an auto-report is being started (their latch covers the
       // gap before isLoading) or messages wait, rather than racing them.
-      (
-        e?: FormEvent,
-        { queueIfBusy = false }: { queueIfBusy?: boolean } = {}
-      ) => {
-        if (e) {
-          e.preventDefault();
-        }
+      ({ queueIfBusy = false }: { queueIfBusy?: boolean } = {}) => {
         const messageText = input.trim();
         if (!messageText) return;
         // Enter on a page is the page's: only Send gets here with one open.
@@ -1783,7 +1772,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
     // typed or brought back meanwhile drops the hold.
     const submitRef = useRef(() => {});
     useLayoutEffect(() => {
-      submitRef.current = () => handleSubmit(undefined, { queueIfBusy: true });
+      submitRef.current = () => handleSubmit({ queueIfBusy: true });
     });
     const holdOptions = useRef(chipOptions);
     holdOptions.current = chipOptions;
@@ -3369,10 +3358,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                 </Button>
               </div>
             )}
-            <form
-              onSubmit={handleSubmit}
-              className="mobile-composer flex flex-col"
-            >
+            <div className="mobile-composer flex flex-col">
               {pendingFiles.length > 0 && (
                 <div
                   aria-label="Attached files"
@@ -3702,9 +3688,14 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                 </div>
                 <div className="flex justify-end gap-2">
                   <Button
-                    type={isLoading ? "button" : "submit"}
                     variant={isLoading ? "destructive" : "default"}
-                    onClick={isLoading ? abortRun : handleSubmit}
+                    onClick={(e) => {
+                      // Send and Stop swap under the pointer: the second click
+                      // on one isn't for the other. A third on Stop does stop.
+                      if (isLoading ? e.detail === 2 : e.detail > 1) return;
+                      if (isLoading) abortRun();
+                      else handleSubmit();
+                    }}
                     // The composer keeps its focus: a blur would take an
                     // open page's word back into the box before the click.
                     onMouseDown={(e) => e.preventDefault()}
@@ -3740,7 +3731,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                   </Button>
                 </div>
               </div>
-            </form>
+            </div>
           </div>
         </div>
       </div>

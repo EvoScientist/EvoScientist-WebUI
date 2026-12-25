@@ -337,7 +337,7 @@ describe("stale thread recovery", () => {
     });
 
     // Back before the backend is asked about the thread.
-    expect(handBack).toHaveBeenCalledWith("hello there");
+    expect(handBack).toHaveBeenCalledWith(["hello there"]);
     expect(projects.refresh).toHaveBeenCalled();
     // One toast, once the check has found the assistant missing.
     await waitFor(() => expect(toast.error).toHaveBeenCalledTimes(1));
@@ -364,6 +364,7 @@ describe("stale thread recovery", () => {
     };
     // The thread has it, and an answer after it.
     act(() => {
+      stream.emitCreated();
       stream.setMessages([
         ...sent.messages,
         { id: "ai-1", type: "ai", content: "Hi." } as Message,
@@ -467,6 +468,37 @@ describe("stale thread recovery", () => {
     expect(toast.error).toHaveBeenCalledTimes(1);
     expect(toast.error).toHaveBeenCalledWith(
       expect.stringContaining("no longer available")
+    );
+  });
+
+  // The composer's notice names it by then, and would again.
+  it("doesn't send a new chat a message that the composer couldn't take", async () => {
+    queryState.initialThreadId = null;
+    const onThreadUnavailable = vi.fn();
+    const { result } = renderChat({ connected: true, onThreadUnavailable });
+    await waitFor(() => expect(result.current.canSend).toBe(true));
+    act(() => {
+      result.current.setRefusalHandler(() => false);
+    });
+
+    const threadId = "0c4f1e2d-7a6b-4c5d-9e8f-1a2b3c4d5e6f";
+    act(() => {
+      result.current.sendMessage("hello there");
+    });
+    act(() => {
+      (stream.getOptions()?.onThreadId as (id: string) => void)(threadId);
+    });
+    act(() => {
+      stream.emitError(
+        new Error('HTTP 404: {"detail":"Thread or assistant not found."}')
+      );
+    });
+
+    await waitFor(() =>
+      expect(onThreadUnavailable).toHaveBeenCalledWith({
+        threadId,
+        unsentMessage: null,
+      })
     );
   });
 });
