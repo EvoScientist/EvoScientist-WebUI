@@ -17,11 +17,13 @@ const CANCELABLE_RUN_STATUSES = ["pending", "running"] as const;
 const failed = (result: PromiseSettledResult<unknown>) =>
   result.status === "rejected" && getHttpStatus(result.reason) !== 404;
 
-/** Cancel the thread's pending and running runs; whether every one was
- *  read and cancelled (a thread or run already gone counts as stopped). */
+/** Cancel the thread's pending and running runs, or `only` some of them;
+ *  whether every one was read and cancelled (a thread or run already gone
+ *  counts as stopped). */
 export async function cancelActiveRuns(
   client: RunCancelClient,
-  threadId: string
+  threadId: string,
+  only: (run: { run_id: string }) => boolean = () => true
 ): Promise<boolean> {
   const lists = await Promise.allSettled(
     CANCELABLE_RUN_STATUSES.map((status) =>
@@ -30,6 +32,7 @@ export async function cancelActiveRuns(
   );
   const runIds = lists
     .flatMap((result) => (result.status === "fulfilled" ? result.value : []))
+    .filter(only)
     .map((run) => run.run_id);
   const cancels = await Promise.allSettled(
     runIds.map((runId) => client.runs.cancel(threadId, runId))
