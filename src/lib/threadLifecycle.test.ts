@@ -24,6 +24,15 @@ describe("cancelActiveRuns", () => {
     expect(client.runs.cancel).toHaveBeenCalledWith("t1", "r2");
   });
 
+  it("cancels only the runs it is given", async () => {
+    const client = fakeClient({
+      pending: [{ run_id: "r1" }],
+      running: [{ run_id: "r2" }],
+    });
+    await cancelActiveRuns(client, "t1", ({ run_id }) => run_id === "r1");
+    expect(client.runs.cancel.mock.calls).toEqual([["t1", "r1"]]);
+  });
+
   it("does nothing when there are no active runs", async () => {
     const client = fakeClient({});
     await cancelActiveRuns(client, "t1");

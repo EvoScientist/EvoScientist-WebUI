@@ -156,6 +156,7 @@ describe("recovery poll", () => {
     // approval the aborted run paused on and must NOT re-surface it — the
     // bounce-back this PR removes — while the partial turn's messages still
     // arrive.
+    sessionStorage.setItem("lg:stream:t-1", "run-1");
     const { result } = renderChat({ connected: true });
     act(() => {
       stream.setLoading(true);
@@ -164,6 +165,7 @@ describe("recovery poll", () => {
       result.current.abortRun();
     });
     expect(stream.getStopCallCount()).toBe(1);
+    expect(sessionStorage).toHaveLength(0);
     act(() => {
       stream.setLoading(false);
     });

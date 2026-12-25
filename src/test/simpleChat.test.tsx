@@ -238,6 +238,7 @@ describe("simple chat scenario", () => {
     act(() => {
       result.current.sendMessage("hi");
       stream.setLoading(true);
+      stream.emitCreated();
     });
     expect(result.current.isLoading).toBe(true);
 
@@ -264,6 +265,7 @@ describe("simple chat scenario", () => {
     act(() => {
       result.current.sendMessage("apply the edits");
       stream.setLoading(true);
+      stream.emitCreated();
     });
     act(() => {
       result.current.abortRun();
@@ -294,6 +296,7 @@ describe("simple chat scenario", () => {
     act(() => {
       result.current.sendMessage("hi");
       stream.setLoading(true);
+      stream.emitCreated();
       stream.emitCustomEvent({
         type: "model_retry",
         attempt: 2,
@@ -379,6 +382,7 @@ describe("simple chat scenario", () => {
     const { result } = renderChat({ connected: true });
     act(() => {
       result.current.sendMessage("hi");
+      stream.emitCreated();
       stream.setInterrupt({
         value: { action_requests: [{ name: "execute", args: {} }] },
       });
@@ -415,6 +419,7 @@ describe("simple chat scenario", () => {
     act(() => {
       result.current.resumeInterrupt({ decisions: [{ type: "approve" }] });
       stream.setLoading(true);
+      stream.emitCreated();
     });
 
     // Agent proposes the next tool call — its approval surfaces live.
