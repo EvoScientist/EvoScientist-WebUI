@@ -228,6 +228,41 @@ describe("ChatInterface composition", () => {
     expect(screen.queryAllByTestId("stub-ActionGroup")).toHaveLength(0);
   });
 
+  it.each([
+    "<details><summary>Full log</summary>All passed.</details>",
+    "You are in the middle of a conversation that has been summarized.",
+    "Here is a summary of the conversation to date: one haiku.",
+    "## SESSION INTENT\nWrite a haiku.",
+  ])("shows a reply with a compaction summary's tag or words: %s", (text) => {
+    renderChatInterface();
+    act(() => {
+      stream.setMessages([humanTurn("hi"), aiTurn(text, "a1")]);
+    });
+    expect(getLastProps<{ message: Message }>("ChatMessage")?.message.id).toBe(
+      "a1"
+    );
+  });
+
+  it("hides a compaction summary streamed as a message, but not the reply", () => {
+    renderChatInterface();
+    act(() => {
+      stream.setMessagesMetadata({
+        s1: { langgraph_node: "model", lc_source: "summarization" },
+        a1: { langgraph_node: "model" },
+      });
+      stream.setMessages([
+        humanTurn("hi", "h1"),
+        aiTurn("The user wants a haiku.", "s1"),
+        aiTurn("<summary>Snow falls.</summary>", "a1"),
+      ]);
+      stream.setLoading(true);
+    });
+    expect(screen.getAllByTestId("stub-ChatMessage")).toHaveLength(2);
+    expect(getLastProps<{ message: Message }>("ChatMessage")?.message.id).toBe(
+      "a1"
+    );
+  });
+
   it("groups tool-call messages into an ActionGroup and passes the interrupt through", () => {
     renderChatInterface();
     act(() => {
