@@ -29,68 +29,12 @@
 // `{body}` is the LLM-authored summary (## SESSION INTENT / ## SUMMARY /
 // ## ARTIFACTS / ## NEXT STEPS).
 
-import type { Message } from "@langchain/langgraph-sdk";
-import { extractStringFromMessageContent } from "@/app/utils/utils";
-
 export interface SummarizationEvent {
   cutoffIndex: number;
   /** The raw summary message content (wrapper + body). */
   content: string;
   /** Path where the full history was offloaded, or null. */
   filePath: string | null;
-}
-
-/**
- * The marker deepagents/langchain stamps on the summary HumanMessage's
- * `additional_kwargs`. Most reliable signal when the summary lands in
- * `messages` (langchain `before_model` path) rather than `_summarization_event`.
- */
-function isSummarizationMarkerMessage(message: Message): boolean {
-  if (message.type !== "human") return false;
-  const ak = (message as { additional_kwargs?: Record<string, unknown> })
-    .additional_kwargs;
-  return ak?.["lc_source"] === "summarization";
-}
-
-/**
- * Content-pattern fallback: true when the text looks like a compaction summary.
- * Matches the wrapper templates OR the default summary section structure
- * (so it also catches a transient mid-stream summary that carries no marker).
- */
-export function isSummarizationContent(
-  text: string | null | undefined
-): boolean {
-  if (!text) return false;
-  if (
-    /\bconversation that has been summarized\b/.test(text) ||
-    /\bHere is a summary of the conversation to date\b/.test(text) ||
-    /<summary>[\s\S]*<\/summary>/.test(text)
-  ) {
-    return true;
-  }
-  // The summary always OPENS with "## SESSION INTENT" (first section of the
-  // DEFAULT_SUMMARY_PROMPT). Match on that lead header alone so detection fires
-  // the moment it streams in — requiring all sections (… NEXT STEPS) let the
-  // partially-streamed summary leak into the transcript until the last header
-  // arrived. "SESSION INTENT" is summarization-specific vocabulary; normal
-  // assistant answers don't emit it, so a single-header match is safe.
-  return /##\s+SESSION INTENT\b/.test(text);
-}
-
-/**
- * True when a message is a compaction summary.
- *
- * Human messages are matched ONLY by the `lc_source` marker (the persisted
- * summary carries it) — never by content — so a user who happens to type
- * "## SESSION INTENT" is not silently dropped from the transcript. The transient
- * mid-stream summary leak is an AI message with no marker, so it is matched by
- * content via the shared extractor (which also flattens array/content-block
- * message shapes that a bare `typeof content === "string"` check would miss).
- */
-export function isSummarizationMessage(message: Message): boolean {
-  if (message.type === "human") return isSummarizationMarkerMessage(message);
-  if (message.type !== "ai") return false;
-  return isSummarizationContent(extractStringFromMessageContent(message));
 }
 
 /**
