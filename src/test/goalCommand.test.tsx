@@ -1336,19 +1336,26 @@ describe("/goal in the composer", () => {
     expect(textarea.value).toBe("next thing");
   });
 
-  it("keeps a goal request off the message that comes back with it", async () => {
+  // A command goes out alone, and a skill counts only at the start.
+  it.each([
+    [["first", "/goal pause"], "first", ["/goal pause"]],
+    [["first", "/a-skill look"], "first", ["/a-skill look"]],
+    [["first", "/a-skill"], "first", ["/a-skill"]],
+    [["first", "/tmp/a.csv is wrong"], "first\n\n/tmp/a.csv is wrong", []],
+    [["/a-skill look", "second"], "/a-skill look\n\nsecond", []],
+  ])("brings back %j together", async (sent, back, left) => {
     const { textarea, type } = await mount(
       {},
       { threadValues: goalValues("active") }
     );
-    for (const text of ["first", "/goal pause"]) {
+    for (const text of sent) {
       type(text);
       act(() => stream.setLoading(true));
       fireEvent.click(screen.getByRole("button", { name: "Stop generating" }));
       act(() => stream.setLoading(false));
     }
-    await waitFor(() => expect(notSent()).toContain("/goal pause"));
-    expect(textarea.value).toBe("first");
+    await waitFor(() => expect(textarea.value).toBe(back));
+    expect(notSent()).toEqual(left);
   });
 
   // A /word counts only at the start: with a message put ahead of it, Enter

@@ -293,9 +293,10 @@ function unsentSnapshot(
  *  an otherwise empty composer, alone: glued to more text, Enter would send
  *  it all as one goal. `isCommand` says what a text would go out as now (on
  *  a backend without goals "/goal …" is a message). Nothing goes ahead of a
- *  draft's own /word, which counts only at the start. What is left out is
- *  `notSent`, each with its own files: on a draft they would go out with an
- *  unrelated message, so the notice names them instead. */
+ *  draft's own /word or a message's skill, which count only at the start.
+ *  What is left out is `notSent`, each with its own files: on other text
+ *  they would go out with an unrelated message, so the notice names them
+ *  instead. */
 function foldBack(
   items: ComposerItem[],
   draft: string,
@@ -303,14 +304,20 @@ function foldBack(
   isCommand: (item: ComposerItem) => boolean
 ): ComposerSnapshot & { notSent: ComposerItem[] } {
   if (mayPin(draft)) return { text: draft, files: attached, notSent: items };
-  const commands = items.filter((m) => isCommand(m));
-  const messages = items.filter((m) => !isCommand(m));
+  const messages: ComposerItem[] = [];
+  const notSent: ComposerItem[] = [];
+  for (const item of items) {
+    // The space ends its first word.
+    const skill = pinLead(`${item.text} `) !== null;
+    const apart = isCommand(item) || (skill && messages.length > 0);
+    (apart ? notSent : messages).push(item);
+  }
   const base = unsentSnapshot(messages, draft, attached);
-  if (!base.text && base.files.length === 0 && commands.length > 0) {
-    const [first, ...others] = commands;
+  if (!base.text && base.files.length === 0 && notSent.length > 0) {
+    const [first, ...others] = notSent;
     return { text: first.text.trim(), files: first.files, notSent: others };
   }
-  return { ...base, notSent: commands };
+  return { ...base, notSent };
 }
 
 /** The Goal page's rows say what they do. */
