@@ -86,6 +86,7 @@ import {
   type ThreadFolders,
 } from "@/lib/threadBinding";
 import { cancelActiveRuns } from "@/lib/threadLifecycle";
+import { noteStoppedRuns, stoppedRuns, type RunRef } from "@/lib/stoppedRuns";
 
 export type StateType = {
   messages: Message[];
@@ -212,9 +213,7 @@ const sentId = (kwargs: ListedRun["kwargs"]) =>
 /** A run that Stop here ends, known by its id or by what it was sent: it has no
  *  id until the server has named it, and never gets one if the connection breaks
  *  before that. The SDK then sends the request again, which makes another run. */
-type StreamedRun = {
-  id?: string;
-  sent?: string;
+type StreamedRun = RunRef & {
   /** For the composer, if the thread never gets what was sent. */
   text?: string;
   /** Whether Stop was pressed here since it was sent. */
@@ -222,7 +221,7 @@ type StreamedRun = {
 };
 
 const isOneOf = (
-  runs: StreamedRun[],
+  runs: RunRef[],
   { run_id, kwargs }: { run_id: string; kwargs?: ListedRun["kwargs"] }
 ) => {
   const sent = sentId(kwargs);
@@ -1183,7 +1182,7 @@ export function useChat({
   useEffect(() => {
     // Stop can come before the page knows the thread of a new chat.
     if (isNewChatThread(threadId)) return;
-    for (const run of streamedRunsRef.current) run.text = undefined;
+    streamedRunsRef.current = [];
     userAbortedRef.current = false;
     setRunStopped(false);
     setResolvedInterruptKey(null);
@@ -1481,6 +1480,16 @@ export function useChat({
           unsaved.length > 0
             ? await client.runs.list(threadId)
             : [];
+        // It can be further back than the ten runs listed: all that a sub-agent
+        // asks for is in the state of the run that called it.
+        const writer: ListedRun | undefined =
+          runs.find(({ run_id }) => run_id === writerId) ??
+          (paused && state.metadata?.run_id
+            ? await client.runs.get(threadId, writerId).catch((error) => {
+                if (getHttpStatus(error) === 404) return undefined;
+                throw error;
+              })
+            : undefined);
         if (poll.signal.aborted) return;
         const queued = runs.some(({ status }) => status === "pending");
         const running = runs.find(({ status }) => status === "running");
@@ -1488,7 +1497,6 @@ export function useChat({
         const last: ListedRun | undefined =
           running ??
           runs.reduce((a, b) => (b.updated_at > a.updated_at ? b : a), runs[0]);
-        const writer = runs.find(({ run_id }) => run_id === writerId);
         if (
           unsaved.length > 0 &&
           !runs.some(
@@ -1508,7 +1516,7 @@ export function useChat({
         // What waits is up to the run that wrote the state, and to those that
         // answered it since. A message's run writes a state first of all: one
         // that hasn't was cancelled in the queue, or failed to start. A writer
-        // that isn't listed was a terminal's turn, or a run that the server lost
+        // that isn't found was a terminal's turn, or a run that the server lost
         // when it was killed: how that ended can't be told.
         const since = writer?.updated_at ?? state.created_at ?? "";
         const turn = [
@@ -1537,7 +1545,11 @@ export function useChat({
             if (!waiting) setResolvedInterruptKey(liveInterruptKey);
           }
         }
-        const stopped = streamedRunsRef.current.filter((run) => run.stopped);
+        const stopped = [
+          ...streamedRunsRef.current.filter((run) => run.stopped),
+          // Stopped on an earlier page, gone before it had closed their pause.
+          ...stoppedRuns(),
+        ];
         const stoppedHere =
           userAbortedRef.current || turn.some((r) => isOneOf(stopped, r));
         setRunStopped(
@@ -1573,8 +1585,8 @@ export function useChat({
     };
     if (!loading) void attempt();
     return () => {
-      // A stop is seen through even when the chat is left: opened again, it
-      // would take the approval for one that waits.
+      // A stop is seen through even when the chat is left: other clients would
+      // take the approval for one that waits.
       if (!userAbortedRef.current) poll.abort(abortError());
       // By then the stream's end has started another poll, unless this is the
       // chat being left.
@@ -1864,8 +1876,10 @@ export function useChat({
   const abortRun = useCallback(() => {
     userAbortedRef.current = true;
     setRunStopped(true);
-    for (const run of streamedRunsRef.current) run.stopped = true;
-    const [latest] = streamedRunsRef.current;
+    const streamed = streamedRunsRef.current;
+    noteStoppedRuns(streamed.filter((run) => !run.stopped));
+    for (const run of streamed) run.stopped = true;
+    const [latest] = streamed;
     if (threadId) cancelStreamedRuns(threadId, latest?.id);
     // The server may have the run already, so giving up the request wouldn't
     // end it: `onCreated` does, once the run has an id.

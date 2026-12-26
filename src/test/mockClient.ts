@@ -90,11 +90,19 @@ export class MockClient {
     stream: vi.fn(),
     joinStream: vi.fn(),
     list: vi.fn(
-      async (id: string, options?: { status?: string }): Promise<MockRun[]> =>
-        (this.runLists.get(id) ?? []).filter(
-          ({ status }) => !options?.status || options.status === status
-        )
+      async (
+        id: string,
+        { status, limit = 10 }: { status?: string; limit?: number } = {}
+      ): Promise<MockRun[]> =>
+        (this.runLists.get(id) ?? [])
+          .filter((run) => !status || run.status === status)
+          .slice(0, limit)
     ),
+    get: vi.fn(async (id: string, run: string): Promise<MockRun> => {
+      const found = this.runLists.get(id)?.find(({ run_id }) => run_id === run);
+      if (!found) throw Object.assign(new Error("HTTP 404"), { status: 404 });
+      return found;
+    }),
     cancel: vi.fn(async (_thread: string, _run: string) => {}),
   };
 }
