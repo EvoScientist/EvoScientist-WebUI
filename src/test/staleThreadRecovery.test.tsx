@@ -214,6 +214,17 @@ describe("stale thread recovery", () => {
     expect(toast.error).not.toHaveBeenCalled();
   });
 
+  it("doesn't go back to a new chat that was left before it had a thread", () => {
+    queryState.initialThreadId = null;
+    const { result, unmount } = renderChat({ connected: true });
+    act(() => {
+      result.current.sendMessage("hello there");
+    });
+    unmount();
+    (stream.getOptions()?.onThreadId as (id: string) => void)("t-new");
+    expect(queryState.setThreadId).not.toHaveBeenCalled();
+  });
+
   it("does not clear the URL for unrelated errors", () => {
     renderChat({ connected: false });
 

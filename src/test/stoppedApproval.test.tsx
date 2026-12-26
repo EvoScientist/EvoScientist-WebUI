@@ -87,17 +87,18 @@ describe("a pending approval", () => {
 
   /** The server: `pending` approvals (none: a cut-off turn) and the run, with
    *  those `before` it. `writer` is the run that wrote this state, null for a
-   *  terminal's turn, which has none. When it did only matters if the server
-   *  doesn't list it. */
+   *  terminal's turn, which has none. When it did (`created_at`) only matters
+   *  if the server doesn't list it. */
   const serve = (
     run: ServedRun | null,
     pending: unknown[] = [approval()],
     before: MockRun[] = [{ run_id: "run-0", status: "success" }],
-    writer: string | null = run?.run_id ?? "run-1"
+    writer: string | null = run?.run_id ?? "run-1",
+    created_at = at(2)
   ) => {
     client.setThreadState("t-1", {
       metadata: writer ? { run_id: writer } : {},
-      created_at: at(2),
+      created_at,
       next: ["tools"],
       tasks: [{ interrupts: pending }],
       values: { messages },
@@ -891,6 +892,64 @@ describe("a pending approval", () => {
       expect(result.current.pauseConfirmed).toBe(false);
       expect(client.threads.updateState).not.toHaveBeenCalled();
     });
+
+    it("is left to the user when a terminal's turn has raised it, and the server refused the only message", async () => {
+      serve(null, [], [], null);
+      const { result } = renderChat({ connected: true });
+      await waitFor(() => expect(result.current.canSend).toBe(true));
+      act(() => {
+        expect(result.current.sendMessage("never mind")).toBe(true);
+      });
+      act(() => stream.setLoading(true));
+      act(() => result.current.abortRun());
+      serve(null, [approval()], [], null);
+      refuse();
+      await waitFor(() => expect(result.current.interrupt).toBeDefined());
+      expect(result.current.pauseConfirmed).toBe(false);
+      expect(client.threads.updateState).not.toHaveBeenCalled();
+    });
+
+    /** A terminal's turn raised it: it is answered here, and that stopped. */
+    const stopAnswer = async (run: ServedRun | null) => {
+      serve(run, [approval()], [], null);
+      const chat = renderChat({ connected: true });
+      await waitFor(() =>
+        expect(chat.result.current.pauseConfirmed).toBe(false)
+      );
+      act(() => {
+        chat.result.current.resumeInterrupt({
+          "int-1": { decisions: [{ type: "approve" }] },
+        });
+      });
+      act(() => stream.setLoading(true));
+      act(() => chat.result.current.abortRun());
+      return chat;
+    };
+
+    it("is left to the user when the terminal has raised another since, and the server refused the answer", async () => {
+      const { result } = await stopAnswer(null);
+      serve(null, [approval("int-2")], [], null, at(3));
+      refuse();
+      await waitFor(() =>
+        expect(result.current.interrupt).toEqual(approval("int-2"))
+      );
+      expect(client.threads.updateState).not.toHaveBeenCalled();
+    });
+
+    it.each([
+      ["no run", null],
+      ["an earlier run", { status: "success", updated_at: at(1), ...message }],
+    ])(
+      "is closed when a terminal's was answered first, and the server refused that and lists %s",
+      async (_what, run) => {
+        const { result } = await stopAnswer(run);
+        refuse();
+        await waitFor(() =>
+          expect(client.threads.updateState).toHaveBeenCalledWith("t-1", CLOSE)
+        );
+        expect(result.current.interrupt).toBeUndefined();
+      }
+    );
 
     it.each([
       [
