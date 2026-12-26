@@ -154,6 +154,13 @@ export function autoApproveDecisions(
       decisions.push({ type: "approve" });
       continue;
     }
+    // A command that asks to write outside the core's sandbox is left to the
+    // user: the core can't tell an automatic answer from a click. As in the
+    // core, any value but null or an empty list counts.
+    const paths = request.args?.["extra_write_paths"];
+    if (paths != null && !(Array.isArray(paths) && paths.length === 0)) {
+      return null;
+    }
     const command =
       request.args && typeof request.args["command"] === "string"
         ? (request.args["command"] as string)
