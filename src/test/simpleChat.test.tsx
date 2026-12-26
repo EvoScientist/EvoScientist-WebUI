@@ -7,7 +7,7 @@
 // visible transcript with no error side-effects.
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
-import { act } from "@testing-library/react";
+import { act, waitFor } from "@testing-library/react";
 import { toast } from "sonner";
 import type { Message } from "@langchain/langgraph-sdk";
 import {
@@ -181,6 +181,27 @@ describe("simple chat scenario", () => {
       "hello, human"
     );
     expect(result.current.interrupt).toBeUndefined();
+  });
+
+  it("stays on the page while its history is loaded, as its first run ends", async () => {
+    const { result } = renderChat({ connected: true });
+    act(() => {
+      result.current.sendMessage("hello there");
+    });
+    act(() => {
+      (stream.getOptions()?.onThreadId as (id: string) => void)("t-new");
+      stream.setThreadLoading(true);
+    });
+    expect(result.current.isThreadLoading).toBe(false);
+
+    // The first run was stopped instead: the next one's end loads it.
+    act(() => stream.setThreadLoading(false));
+    await waitFor(() => expect(result.current.canSend).toBe(true));
+    act(() => {
+      expect(result.current.sendMessage("again")).toBe(true);
+    });
+    act(() => stream.setThreadLoading(true));
+    expect(result.current.isThreadLoading).toBe(false);
   });
 
   it("does not surface an error toast in the happy path", () => {
