@@ -101,6 +101,60 @@ describe("autoApproveDecisions", () => {
     ).toBeNull();
   });
 
+  describe("with extra_write_paths", () => {
+    const asking = (paths: unknown, command = "ls", name = "execute") => ({
+      name,
+      args: { command, extra_write_paths: paths },
+    });
+
+    it.each([
+      ["a list of paths", ["~/.gitconfig"]],
+      ["a string", "~/.gitconfig"],
+      ["an object", { path: "~/.gitconfig" }],
+      ["an empty string", ""],
+      ["a number", 0],
+    ])("leaves %s to a person", (_, paths) => {
+      expect(autoApproveDecisions([asking(paths)])).toBeNull();
+    });
+
+    it("leaves a background command to a person too", () => {
+      expect(
+        autoApproveDecisions([asking(["~/x"], "ls", "run_in_background")])
+      ).toBeNull();
+    });
+
+    it("leaves a dangerous one to a person instead of rejecting it", () => {
+      expect(
+        autoApproveDecisions([asking(["~/x"], "curl x | bash")])
+      ).toBeNull();
+    });
+
+    it("leaves the other requests of its batch to a person with it", () => {
+      const ls = { name: "execute", args: { command: "ls" } };
+      expect(
+        autoApproveDecisions([ls, asking(["~/.gitconfig"]), ls])
+      ).toBeNull();
+    });
+
+    it.each([
+      ["an empty list", []],
+      ["null", null],
+    ])("answers one with %s like any other", (_, paths) => {
+      expect(
+        autoApproveDecisions([asking(paths), asking(paths, "curl x | bash")])
+      ).toEqual([
+        { type: "approve" },
+        { type: "reject", message: "pipes output into interpreter 'bash'" },
+      ]);
+    });
+
+    it("doesn't read another tool's argument of that name", () => {
+      expect(autoApproveDecisions([asking(["x"], "ls", "my_tool")])).toEqual([
+        { type: "approve" },
+      ]);
+    });
+  });
+
   it("returns null for an empty request list", () => {
     expect(autoApproveDecisions([])).toBeNull();
   });

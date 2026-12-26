@@ -1188,11 +1188,11 @@ describe("ChatInterface composition", () => {
   const waitForApproval = (
     command: string,
     runStatus: string,
-    call = aiToolCallTurn("execute", { command }, "t1")
+    call = aiToolCallTurn("execute", { command }, "t1"),
+    interrupt = executeInterrupt(command)
   ) => {
     const client = getActiveMockClient();
     const messages = [humanTurn("go"), call];
-    const interrupt = executeInterrupt(command);
     client.setThreadState("t-1", {
       metadata: { run_id: "run-1" },
       next: ["tools"],
@@ -1257,7 +1257,15 @@ describe("ChatInterface composition", () => {
      *  composer. */
     const runToApproval = async (
       runStatus: string,
-      { followUps = [], call }: { followUps?: string[]; call?: Message } = {}
+      {
+        followUps = [],
+        call,
+        interrupt,
+      }: {
+        followUps?: string[];
+        call?: Message;
+        interrupt?: ReturnType<typeof executeInterrupt>;
+      } = {}
     ) => {
       const { container } = renderChatInterface();
       const composer = container.querySelector("textarea")!;
@@ -1270,7 +1278,7 @@ describe("ChatInterface composition", () => {
       enter("go");
       act(() => stream.setLoading(true));
       followUps.forEach(enter);
-      waitForApproval("ls", runStatus, call);
+      waitForApproval("ls", runStatus, call, interrupt);
       act(() => stream.setLoading(false));
       return composer;
     };
@@ -1305,6 +1313,38 @@ describe("ChatInterface composition", () => {
       expect(sentAfterGo()[0].options).toMatchObject({
         command: { resume: { "int-1": { decisions: [{ type: "approve" }] } } },
       });
+    });
+
+    const writesOutside = {
+      name: "execute",
+      args: { command: "ls", extra_write_paths: ["~/.gitconfig"] },
+    };
+
+    it("leaves a command that asks to write outside the sandbox to the user", async () => {
+      const interrupt = multiActionInterrupt([writesOutside]);
+      await runToApproval("success", { interrupt });
+      await answers();
+      expect(sentAfterGo()).toHaveLength(0);
+      expect(group()).toMatchObject({
+        actionRequests: [writesOutside],
+        approvalAutoResolves: false,
+        isLoading: false,
+      });
+    });
+
+    it("shows the cards of a sub-agent's batch with such a command", async () => {
+      const call = aiToolCallTurn("task", { subagent_type: "code-agent" });
+      const interrupt = multiActionInterrupt([
+        { name: "execute", args: { command: "ls" } },
+        writesOutside,
+      ]);
+      await runToApproval("success", { call, interrupt });
+      await answers();
+      expect(sentAfterGo()).toHaveLength(0);
+      expect(screen.getAllByRole("button", { name: "Approve" })).toHaveLength(
+        2
+      );
+      expect(screen.getByText(/~\/\.gitconfig/)).toBeTruthy();
     });
 
     it("approves nothing of a stopped run, and frees the composer", async () => {
