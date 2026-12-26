@@ -72,6 +72,29 @@ describe("withoutNestedRuns", () => {
     });
   });
 
+  it("drops the model call that writes a compaction's summary, a sub-agent's too", async () => {
+    const raw = fakeClient();
+    const summary = [{ type: "ai" }, { lc_source: "summarization" }];
+    const reply = [{ type: "ai", content: "<summary>Hi</summary>" }, {}];
+    const others = [
+      { event: "messages", data: reply },
+      { event: "messages|tools:y", data: reply },
+      { event: "custom", data: [] },
+      { event: "end", data: null },
+    ];
+    raw.runs.stream.mockImplementation(async function* () {
+      yield { event: "messages", data: summary };
+      yield { event: "messages|tools:x", data: summary };
+      yield* others;
+    } as never);
+    const client = withoutNestedRuns(raw as unknown as Client);
+    const kept: unknown[] = [];
+    for await (const chunk of client.runs.stream("t1", "a1", {})) {
+      kept.push(chunk);
+    }
+    expect(kept).toEqual(others);
+  });
+
   it("leaves every other member to the original client", async () => {
     const raw = fakeClient();
     const client = withoutNestedRuns(raw as unknown as Client);

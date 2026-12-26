@@ -19,15 +19,26 @@ export function isNestedRunEvent(event: string): boolean {
   return !namespace[0].startsWith("tools:");
 }
 
-async function* withoutNested<T extends { event: string }>(
+/** Whether an event is from the model call that writes a compaction's summary.
+ *  Cores before 0.4.3 stream it like a reply, but never save it. Go by the
+ *  call's own mark, not by the text, which a reply can hold too. */
+function isSummaryCall(data: unknown): boolean {
+  return Array.isArray(data) && data[1]?.lc_source === "summarization";
+}
+
+type StreamEvent = { event: string; data?: unknown };
+
+async function* withoutNested<T extends StreamEvent>(
   stream: AsyncIterable<T>
 ): AsyncGenerator<T> {
   for await (const chunk of stream) {
-    if (!isNestedRunEvent(chunk.event)) yield chunk;
+    if (!isNestedRunEvent(chunk.event) && !isSummaryCall(chunk.data)) {
+      yield chunk;
+    }
   }
 }
 
-type Streaming = (...args: unknown[]) => AsyncIterable<{ event: string }>;
+type Streaming = (...args: unknown[]) => AsyncIterable<StreamEvent>;
 
 /** `target` with `override` in front: every other member is read from the
  *  real object and its methods run on it. The SDK's clients fetch through a
@@ -50,7 +61,8 @@ function overlay<T extends object>(target: T, override: Partial<T>): T {
 }
 
 /** The same client, but its runs.stream and runs.joinStream skip nested
- *  runs' events. For useStream only; other calls keep the plain client. */
+ *  runs' events and a compaction's own model call. For useStream only; other
+ *  calls keep the plain client. */
 export function withoutNestedRuns(client: Client): Client {
   const runs = client.runs;
   const stream = runs.stream as unknown as Streaming;

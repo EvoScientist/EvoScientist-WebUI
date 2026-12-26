@@ -43,16 +43,12 @@ export interface SummarizationEvent {
  * recognized.
  */
 export function extractSummaryBody(raw: string): string {
-  if (!raw) return "";
-  // Prefer the explicit <summary>…</summary> region.
-  const tagged = raw.match(/<summary>\s*([\s\S]*?)\s*<\/summary>/);
-  if (tagged) return tagged[1].trim();
-  // "Here is a summary of the conversation to date:\n\n{body}"
-  const lead = raw.match(
-    /Here is a summary of the conversation to date:\s*([\s\S]*)$/
-  );
-  if (lead) return lead[1].trim();
-  return raw.trim();
+  // The summary can quote the tags, or the words of the other wrapper.
+  const [, body = raw] =
+    raw.match(/^Here is a summary of the conversation to date:([\s\S]*)/) ??
+    raw.match(/<summary>([\s\S]*)<\/summary>/) ??
+    [];
+  return body.trim();
 }
 
 /**

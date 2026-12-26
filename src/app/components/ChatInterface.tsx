@@ -2281,13 +2281,7 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
         }
         const meta = stream.getMessagesMetadata(message)?.streamMetadata;
         const ns = meta?.["langgraph_checkpoint_ns"];
-        if (typeof ns === "string" && ns.includes("|")) return false;
-        // Compaction writes its summary in a model call of its own, and cores
-        // before 0.4.3 can stream that call as an AI message, never saved to
-        // the thread. Drop it here: the summary is surfaced from
-        // `_summarization_event` as a collapsible block instead. Go by the
-        // call's own mark, not by the text, which a reply can hold too.
-        return meta?.["lc_source"] !== "summarization";
+        return !(typeof ns === "string" && ns.includes("|"));
       });
       const completedToolCallIds = new Set<string>();
       for (const message of visibleMessages) {
@@ -2512,8 +2506,8 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       if (!summarizationEvent) return null;
       const processedIds = new Set(processedMessages.map((d) => d.message.id));
       // Anchor before the first STILL-VISIBLE message at or after the cutoff, so
-      // a filtered boundary message (a tool result, or the transient summary
-      // leak itself) doesn't bump the block to the very end of the transcript.
+      // a filtered boundary message (a tool result) doesn't bump the block to the
+      // very end of the transcript.
       for (let i = summarizationEvent.cutoffIndex; i < messages.length; i++) {
         const id = messages[i]?.id;
         if (id != null && processedIds.has(id)) return id;
