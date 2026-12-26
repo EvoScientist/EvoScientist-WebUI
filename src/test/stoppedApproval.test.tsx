@@ -1052,6 +1052,7 @@ describe("a pending approval", () => {
         const before: MockRun[] = [{ ...raiser, ...message }];
         const { result } = stopRun(paused, [approval()], before, writer);
         await waitFor(() => expect(client.runs.list).toHaveBeenCalled());
+        await waitFor(() => expect(result.current.canSend).toBe(true));
         next.forEach((run_id, i) => {
           if (i > 0) act(() => result.current.abortRun());
           if (i > 0) act(() => stream.setLoading(false));
