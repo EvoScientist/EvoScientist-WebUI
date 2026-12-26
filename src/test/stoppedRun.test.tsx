@@ -26,6 +26,8 @@ const active = vi.hoisted(() => ({
   client: null as unknown,
   /** The thread the page is on; null for a new chat. */
   thread: null as string | null,
+  /** Opens another in its place, as the browser's Back does. */
+  go: (_thread: string | null) => {},
 }));
 
 vi.mock("@/providers/ClientProvider", async (importOriginal) => {
@@ -48,11 +50,11 @@ vi.mock("nuqs", async () => {
   return {
     useQueryState: () => {
       const [thread, show] = react.useState(active.thread);
-      const go = react.useCallback((id: string | null) => {
+      active.go = react.useCallback((id: string | null) => {
         active.thread = id;
         show(id);
       }, []);
-      return [thread, go];
+      return [thread, active.go];
     },
   };
 });
@@ -696,26 +698,47 @@ describe("a stopped run", () => {
       }
     );
 
-    it("leaves no approval behind if it is lost and the next one is refused", async () => {
-      const client = endless();
-      const first = slowly(client);
-      const { result } = await send(client);
-      act(() => result.current.abortRun());
-      await lost(first);
-      await waitFor(() => expect(result.current.isLoading).toBe(false));
+    const sendOwn = async (client: FakeClient) => {
+      const sent = slowly(client);
+      return { ...(await send(client)), ...sent };
+    };
+    it.each([
+      ["its own", sendOwn],
+      ["an earlier run's", sendNext],
+      [
+        "its own, with the browser's storage full",
+        (client: FakeClient) => {
+          const setItem = () => {
+            throw new Error("full");
+          };
+          vi.stubGlobal("localStorage", { getItem: () => null, setItem });
+          return sendOwn(client);
+        },
+      ],
+    ])(
+      "leaves no approval behind if it is lost and the next one is refused (%s)",
+      async (_whose, start) => {
+        const client = endless();
+        const { result, ...sent } = await start(client);
+        act(() => result.current.abortRun());
+        await lost(sent);
+        await waitFor(() => expect(result.current.isLoading).toBe(false));
 
-      const next = slowly(client, LATER_RUN);
-      act(() => {
-        sayHi(result.current);
-      });
-      await waitFor(() => expect(client.runs.stream).toHaveBeenCalledTimes(2));
-      pauseOn(client, { run_id: RUN, status: "success", ...sentIn(client) });
-      await refused(next);
-      await waitFor(() =>
-        expect(client.threads.updateState).toHaveBeenCalledWith(THREAD, CLOSE)
-      );
-      expect(result.current.interrupt).toBeUndefined();
-    });
+        const sentFirst = sentIn(client);
+        const next = slowly(client, LATER_RUN);
+        client.runs.stream.mockClear();
+        act(() => {
+          sayHi(result.current);
+        });
+        await waitFor(() => expect(client.runs.stream).toHaveBeenCalled());
+        pauseOn(client, { run_id: RUN, status: "success", ...sentFirst });
+        await refused(next);
+        await waitFor(() =>
+          expect(client.threads.updateState).toHaveBeenCalledWith(THREAD, CLOSE)
+        );
+        expect(result.current.interrupt).toBeUndefined();
+      }
+    );
 
     it("doesn't keep Stop from ending one sent once the chat is opened again", async () => {
       const client = endless();
@@ -774,9 +797,82 @@ describe("a stopped run", () => {
           result.current.abortRun();
         });
         await fail(refusal(404, '{"detail":"Thread or assistant not found."}'));
-        expect(handBack).toHaveBeenCalledWith(text);
+        expect(handBack).toHaveBeenCalledWith([text]);
       }
     );
+  });
+
+  describe("by Stop, on a page that is gone before it has closed the approval", () => {
+    /** Stop, and the page is closed or loaded again before it learns more. */
+    const stopAndLeave = async (
+      what: typeof sayHi,
+      isNamed: boolean,
+      client = endless()
+    ) => {
+      const { answer } = slowly(client);
+      const { result, unmount } = await send(client, what);
+      if (isNamed) await answer();
+      client.threads.getState.mockReturnValue(new Promise(() => {}));
+      act(() => result.current.abortRun());
+      unmount();
+      return client;
+    };
+    const expectClosed = async (client: FakeClient) => {
+      const { result } = open(client);
+      await waitFor(() =>
+        expect(client.threads.updateState).toHaveBeenCalledWith(THREAD, CLOSE)
+      );
+      expect(result.current.interrupt).toBeUndefined();
+    };
+
+    describe.each([
+      ["a message", sayHi],
+      ["a goal", setGoal],
+      ["an answer", approve],
+    ])("%s", (_what, what) => {
+      it.each([
+        ["after it had a name", true, RUN],
+        ["after it had a name, and it was sent twice", true, TWIN],
+        ["before it had a name", false, TWIN],
+      ])(
+        "leaves no approval behind if Stop came %s",
+        async (_when, isNamed, run_id) => {
+          const gone = await stopAndLeave(what, isNamed);
+          // The run itself is known by its id alone.
+          const sent = run_id === TWIN && sentIn(gone);
+          const run = { run_id, status: "success", ...sent };
+          await expectClosed(endless({ approval: approvalOf("int-2"), run }));
+        }
+      );
+    });
+
+    it("leaves no approval of a sub-agent behind", async () => {
+      await stopAndLeave(approve, true);
+      // It is still in the state of the run that called the sub-agent.
+      const run = { run_id: "of another client", status: "success" };
+      const answer = { run_id: RUN, status: "success", updated_at: "2" };
+      const client = endless({ approval: approvalOf("int-2"), run });
+      client.runs.list.mockImplementation(
+        listing([answer, { ...run, updated_at: "1" }])
+      );
+      await expectClosed(client);
+    });
+
+    it("leaves no approval behind whose answer is lost", async () => {
+      const run = { run_id: "of another client", status: "success" };
+      await stopAndLeave(approve, false, endless({ approval, run }));
+      await expectClosed(endless({ approval, run }));
+    });
+
+    it("leaves a newer run's approval alone", async () => {
+      await stopAndLeave(sayHi, true);
+      const run = { run_id: LATER_RUN, status: "success" };
+      const client = endless({ approval, run });
+      const { result } = open(client);
+      await waitFor(() => expect(result.current.pauseConfirmed).toBe(true));
+      expect(result.current.interrupt).toEqual(approval);
+      expect(client.threads.updateState).not.toHaveBeenCalled();
+    });
   });
 
   describe.each([
@@ -811,6 +907,414 @@ describe("a stopped run", () => {
         [THREAD, LATER_RUN],
       ]);
     });
+  });
+
+  describe("by Stop, before the thread has what it was sent", () => {
+    type Chat = Pick<ReturnType<typeof open>, "result">;
+    type Sent = { id: string; content: string };
+
+    /** What goes back to the composer, in order. */
+    const watchComposer = ({ result }: Chat, then = () => {}) => {
+      const back: string[] = [];
+      act(() => {
+        result.current.setRefusalHandler((texts) => {
+          back.push(...texts);
+          then();
+        });
+      });
+      return back;
+    };
+    const shown = ({ result }: Chat) =>
+      result.current.messages.map(({ content }) => content);
+    const sentBy = (client: FakeClient, nth = 0) =>
+      (client.runs.stream.mock.calls[nth][2].input as { messages: Sent[] })
+        .messages;
+
+    /** From now on the thread holds `messages` that `writer` wrote last. */
+    const holds = (client: FakeClient, messages?: Sent[], writer = "") => {
+      const values = messages ? { messages } : {};
+      const state = { values, next: [], tasks: [], metadata: {} };
+      if (writer) state.metadata = { run_id: writer };
+      client.threads.getState.mockImplementation(async () => state as never);
+    };
+    /** The state can't be read until the returned function is called. */
+    const stall = (client: FakeClient) => {
+      const read = client.threads.getState.getMockImplementation()!;
+      let answer!: () => void;
+      const answered = new Promise<void>((resolve) => (answer = resolve));
+      client.threads.getState.mockImplementation(async () => {
+        await answered;
+        return read();
+      });
+      return () => act(async () => answer());
+    };
+    const stop = ({ result }: Chat) => act(() => result.current.abortRun());
+    const idle = ({ result }: Chat) =>
+      waitFor(() => expect(result.current.isLoading).toBe(false));
+    /** Sends `next`. When its run begins the thread has `saved` and this one,
+     *  and then the run lists `listed` and this one. The returned function
+     *  breaks its stream for good. */
+    const goOn = async (
+      client: FakeClient,
+      { result }: Chat,
+      saved: Sent[],
+      listed = saved
+    ) => {
+      let lose!: () => void;
+      const broken = new Promise<void>((_, reject) => {
+        lose = () => reject(offline);
+      });
+      client.runs.stream.mockImplementationOnce(async function* (
+        thread,
+        _assistant,
+        payload
+      ) {
+        const next = (payload.input as { messages: Sent[] }).messages;
+        payload.onRunCreated?.({ run_id: LATER_RUN, thread_id: thread });
+        holds(client, [...saved, ...next]);
+        yield { event: "metadata", data: { run_id: LATER_RUN, attempt: 1 } };
+        yield { event: "values", data: { messages: [...listed, ...next] } };
+        yield* fakeClient([], broken).runs.joinStream(thread, "", payload);
+      });
+      act(() => {
+        result.current.sendMessage("next");
+      });
+      await waitFor(() => expect(client.runs.stream).toHaveBeenCalledTimes(2));
+      return () => {
+        client.runs.joinStream.mockImplementation(() => {
+          throw offline;
+        });
+        return act(async () => lose());
+      };
+    };
+
+    it.each([
+      ["a message", sayHi, "hi"],
+      ["a goal", setGoal, "/goal x"],
+    ])("puts %s back in the composer", async (_what, what, text) => {
+      const client = endless();
+      const chat = await send(client, what);
+      const back = watchComposer(chat);
+      client.runs.list.mockImplementation(
+        listing([{ run_id: RUN, status: "interrupted" }])
+      );
+      stop(chat);
+      await waitFor(() => expect(back).toEqual([text]));
+      expect(shown(chat)).toEqual([]);
+
+      // It doesn't come back into the chat with the next one either.
+      act(() => {
+        chat.result.current.sendMessage("again");
+      });
+      await waitFor(() => expect(shown(chat)).toEqual(["again"]));
+      expect(back).toEqual([text]);
+    });
+
+    it("leaves a message in the chat that the thread has", async () => {
+      const client = endless();
+      const chat = await send(client);
+      const back = watchComposer(chat);
+      holds(client, sentBy(client), RUN);
+      client.runs.list.mockImplementation(
+        listing([{ run_id: RUN, status: "interrupted" }])
+      );
+      stop(chat);
+      await waitFor(() => expect(client.runs.list).toHaveBeenCalled());
+      await act(async () => {});
+      expect(back).toEqual([]);
+      expect(shown(chat)).toEqual(["hi"]);
+
+      // That is settled, whatever becomes of the thread.
+      client.threads.getState.mockClear();
+      await goOn(client, chat, []);
+      await waitFor(() => expect(shown(chat)).toEqual(["next"]));
+      expect(client.threads.getState).not.toHaveBeenCalled();
+      expect(back).toEqual([]);
+    });
+
+    it("leaves it there if it is saved after the state was read", async () => {
+      const client = endless();
+      const chat = await send(client);
+      const back = watchComposer(chat);
+      const ended = listing([{ run_id: RUN, status: "interrupted" }]);
+      client.runs.list.mockImplementation(async (thread, query) => {
+        // Stop asks for the runs by their status, the poll for all of them.
+        if (!query) holds(client, sentBy(client), RUN);
+        return ended(thread, query);
+      });
+      stop(chat);
+      await waitFor(() =>
+        expect(client.runs.list).toHaveBeenLastCalledWith(THREAD)
+      );
+      await act(async () => {});
+      expect(back).toEqual([]);
+      expect(shown(chat)).toEqual(["hi"]);
+    });
+
+    it("puts back nothing that was sent before it", async () => {
+      const client = endless();
+      const next = await sendNext(client, (chat) => chat.sendMessage("next"));
+      const back = watchComposer(next);
+      stop(next);
+      await next.answer();
+      await waitFor(() => expect(back).toEqual(["next"]));
+    });
+
+    it("leaves a report in no one's composer", async () => {
+      const client = endless();
+      const chat = await send(client, (chat) =>
+        chat.sendMessage("a report", { mode: "followup" })
+      );
+      const back = watchComposer(chat);
+      stop(chat);
+      await waitFor(() => expect(shown(chat)).toEqual([]));
+      await act(async () => {});
+      expect(back).toEqual([]);
+    });
+
+    it.each([
+      ["running", "has it by then", true],
+      ["pending", "doesn't", false],
+    ])(
+      "waits for its %s run, and the thread %s",
+      async (status, _how, saved) => {
+        const client = endless();
+        const chat = await send(client);
+        const back = watchComposer(chat);
+        const run = { run_id: RUN, status };
+        client.runs.list.mockImplementation(listing([run]));
+        vi.useFakeTimers();
+        stop(chat);
+        await advance(900);
+        expect(back).toEqual([]);
+        expect(shown(chat)).toEqual(["hi"]);
+
+        run.status = "interrupted";
+        if (saved) holds(client, sentBy(client), RUN);
+        await advance(200);
+        expect(back).toEqual(saved ? [] : ["hi"]);
+        expect(shown(chat)).toEqual(saved ? ["hi"] : []);
+      }
+    );
+
+    it("stays in the chat until then, also if its run had no name yet", async () => {
+      const client = endless();
+      const { answer } = slowly(client);
+      const chat = await send(client);
+      const back = watchComposer(chat);
+      const read = stall(client);
+      stop(chat);
+      await answer();
+      expect(client.runs.stream.mock.calls[0][2].signal?.aborted).toBe(true);
+      await idle(chat);
+      expect(shown(chat)).toEqual(["hi"]);
+
+      await read();
+      await waitFor(() => expect(back).toEqual(["hi"]));
+      expect(shown(chat)).toEqual([]);
+    });
+
+    it("doesn't wait for another client's run, and shows what that wrote", async () => {
+      const client = endless();
+      const chat = await send(client);
+      const own = { run_id: RUN, status: "interrupted", updated_at: "1" };
+      const another = { run_id: "another", status: "running", updated_at: "2" };
+      client.runs.list.mockImplementation(listing([another, own]));
+      const back = watchComposer(chat, () => {
+        // That one ends just then.
+        another.status = "success";
+        holds(client, [{ id: "m-2", content: "another's" }], "another");
+      });
+      stop(chat);
+      await waitFor(() => expect(shown(chat)).toEqual(["another's"]));
+      expect(back).toEqual(["hi"]);
+    });
+
+    it("empties a new chat whose thread holds nothing", async () => {
+      active.thread = null;
+      const client = endless();
+      holds(client);
+      const chat = open(client);
+      await waitFor(() => expect(chat.result.current.canSend).toBe(true));
+      const back = watchComposer(chat);
+      act(() => {
+        sayHi(chat.result.current);
+      });
+      await waitFor(() => expect(active.thread).toBe(THREAD));
+      await waitFor(() => expect(client.runs.stream).toHaveBeenCalled());
+      stop(chat);
+      await waitFor(() => expect(back).toEqual(["hi"]));
+      expect(shown(chat)).toEqual([]);
+
+      act(() => {
+        chat.result.current.sendMessage("again");
+      });
+      await waitFor(() => expect(shown(chat)).toEqual(["again"]));
+      stop(chat);
+      await waitFor(() => expect(back).toEqual(["hi", "again"]));
+      expect(shown(chat)).toEqual([]);
+    });
+
+    it.each([
+      ["gets no thread", undefined],
+      ["can't get one", offline],
+    ])("empties a new chat that %s", async (_how, error) => {
+      active.thread = null;
+      const client = endless();
+      let make!: () => void;
+      client.threads.create.mockImplementation(async () => {
+        await new Promise<void>((resolve) => (make = resolve));
+        if (error) throw error;
+        return { thread_id: THREAD };
+      });
+      const chat = open(client);
+      await waitFor(() => expect(chat.result.current.canSend).toBe(true));
+      const back = watchComposer(chat);
+      act(() => {
+        sayHi(chat.result.current);
+      });
+      await waitFor(() => expect(client.threads.create).toHaveBeenCalled());
+      stop(chat);
+      expect(back).toEqual([]);
+      await act(async () => make());
+      await idle(chat);
+      expect(back).toEqual(["hi"]);
+      expect(shown(chat)).toEqual([]);
+      expect(active.thread).toBeNull();
+    });
+
+    it.each([
+      ["refused", refusal(404, "Thread or assistant not found.")],
+      ["lost", offline],
+    ])("puts it back once when its request is %s", async (_how, error) => {
+      const client = endless();
+      const { fail } = slowly(client);
+      const chat = await send(client);
+      const back = watchComposer(chat);
+      stop(chat);
+      await fail(error);
+      await idle(chat);
+      await waitFor(() => expect(back).toEqual(["hi"]));
+      await waitFor(() => expect(client.threads.getState).toHaveBeenCalled());
+      await act(async () => {});
+      expect(back).toEqual(["hi"]);
+    });
+
+    describe("with the next one already sent", () => {
+      /** A message that was stopped, its fate not known yet. */
+      const stopped = async (what = sayHi) => {
+        const client = endless();
+        const chat = await send(client, what);
+        const back = watchComposer(chat);
+        stall(client);
+        stop(chat);
+        await idle(chat);
+        return { client, chat, back };
+      };
+
+      it.each([
+        ["a message", sayHi, "hi"],
+        ["a goal", setGoal, "/goal x"],
+      ])("puts %s back while that one runs", async (_what, what, text) => {
+        const { client, chat, back } = await stopped(what);
+        await goOn(client, chat, []);
+        await waitFor(() => expect(back).toEqual([text]));
+        expect(chat.result.current.isLoading).toBe(true);
+        expect(shown(chat)).toEqual(["next"]);
+        // Without a signal, the SDK may answer with a read made earlier.
+        expect(client.threads.getState).toHaveBeenLastCalledWith(
+          THREAD,
+          undefined,
+          { signal: expect.any(AbortSignal) }
+        );
+      });
+
+      it("leaves it in the chat if the thread has it", async () => {
+        const { client, chat, back } = await stopped();
+        await goOn(client, chat, sentBy(client));
+        await waitFor(() => expect(shown(chat)).toEqual(["hi", "next"]));
+        await act(async () => {});
+        expect(back).toEqual([]);
+      });
+
+      // Cores up to v0.4.6 list the messages anew, bit by bit, when the stopped
+      // run left a call open.
+      it("goes by the thread, not by what the run lists", async () => {
+        const { client, chat, back } = await stopped();
+        await goOn(client, chat, sentBy(client), []);
+        await waitFor(() => expect(shown(chat)).toEqual(["next"]));
+        await act(async () => {});
+        expect(back).toEqual([]);
+      });
+
+      it("puts it back after that one if the thread can't be read before", async () => {
+        const { client, chat, back } = await stopped();
+        client.threads.getState.mockRejectedValueOnce(offline);
+        const lose = await goOn(client, chat, []);
+        await waitFor(() => expect(shown(chat)).toEqual(["next"]));
+        await act(async () => {});
+        expect(back).toEqual([]);
+
+        await lose();
+        await waitFor(() => expect(back).toEqual(["hi"]));
+        expect(shown(chat)).toEqual(["next"]);
+        // That one may still be at work: nobody stopped it.
+        expect(client.runs.cancel.mock.calls).toEqual([[THREAD, RUN]]);
+      });
+
+      it("waits for its own run if that one is refused", async () => {
+        const { client, chat, back } = await stopped();
+        const run = { run_id: RUN, status: "running" };
+        client.runs.list.mockImplementation(listing([run]));
+        const next = slowly(client);
+        act(() => {
+          chat.result.current.sendMessage("next");
+        });
+        holds(client, []);
+        vi.useFakeTimers();
+        await refused(next);
+        await advance(900);
+        expect(back).toEqual([]);
+
+        run.status = "interrupted";
+        await advance(200);
+        expect(back).toEqual(["hi"]);
+      });
+    });
+
+    it("puts both back when the next one is stopped too", async () => {
+      const client = endless();
+      const chat = await send(client);
+      const back = watchComposer(chat);
+      const read = stall(client);
+      stop(chat);
+      await idle(chat);
+      act(() => {
+        chat.result.current.sendMessage("next");
+      });
+      await waitFor(() => expect(client.runs.stream).toHaveBeenCalledTimes(2));
+      stop(chat);
+      await idle(chat);
+      await read();
+      await waitFor(() => expect(back).toEqual(["hi", "next"]));
+      expect(shown(chat)).toEqual([]);
+    });
+
+    it.each(["another thread", null])(
+      "leaves it out of the composer of a chat opened since (%s)",
+      async (opened) => {
+        const client = endless();
+        const chat = await send(client);
+        const back = watchComposer(chat);
+        const read = stall(client);
+        stop(chat);
+        await idle(chat);
+        act(() => active.go(opened));
+        await read();
+        await act(async () => {});
+        expect(back).toEqual([]);
+      }
+    );
   });
 
   it("doesn't end the message sent next when Stop's listing comes late", async () => {

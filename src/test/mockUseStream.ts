@@ -174,6 +174,14 @@ export class MockStreamStore<
     cb?.(run);
   }
 
+  /** The run begins, once it was made and has waited for its turn. */
+  emitMetadata(run_id = "run-1"): void {
+    const cb = this.lastOptions?.onMetadataEvent as
+      | ((data: { run_id: string }) => void)
+      | undefined;
+    cb?.({ run_id });
+  }
+
   emitFinish(): void {
     const cb = this.lastOptions?.onFinish as (() => void) | undefined;
     cb?.();

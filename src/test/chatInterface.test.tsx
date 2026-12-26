@@ -6,11 +6,11 @@
 // the full render tree into scope.
 
 import { vi, describe, it, expect, beforeEach, afterEach } from "vitest";
+import { flushSync } from "react-dom";
 import { toast } from "sonner";
 import {
   act,
   screen,
-  within,
   fireEvent,
   waitFor,
   render,
@@ -63,11 +63,22 @@ vi.mock("@/app/hooks/useThreads", async (importOriginal) => ({
   setThreadModelOverride: writePick,
 }));
 
+/** Opens another thread in place, as the browser's Back does. */
+const url = vi.hoisted(() => ({ open: (_id: string | null) => {} }));
 vi.mock("nuqs", async () => {
   const react = await import("react");
+  const readers = new Set<(id: string | null) => void>();
+  url.open = (id) => readers.forEach((read) => read(id));
   return {
-    // Only "threadId" is read through nuqs under ChatInterface/ChatProvider.
-    useQueryState: () => react.useState<string | null>(mockThreadId),
+    // Only "threadId" is read through nuqs, by ChatProvider and ChatInterface.
+    useQueryState: () => {
+      const [threadId, read] = react.useState(mockThreadId);
+      react.useEffect(() => {
+        readers.add(read);
+        return () => void readers.delete(read);
+      }, []);
+      return [threadId, url.open];
+    },
   };
 });
 
@@ -127,6 +138,7 @@ vi.mock("@/app/components/TasksFilesSidebar", async () => {
   return { FilesPopover: m.stubComponent("FilesPopover") };
 });
 import {
+  TEST_PROJECT,
   TestProjectsProvider,
   mockProjects,
   readyProjects,
@@ -178,9 +190,8 @@ describe("ChatInterface composition", () => {
 
   it("mounts under default state without crashing (empty transcript, composer visible)", () => {
     const { container } = renderChatInterface();
-    // Composer form is the always-present piece — a good smoke signal that
+    // The composer is the always-present piece — a good smoke signal that
     // ChatInterface got through mount without throwing.
-    expect(container.querySelector("form")).not.toBeNull();
     expect(container.querySelector("textarea")).not.toBeNull();
     // No messages, no groups, no ask-user.
     expect(screen.queryAllByTestId("stub-ChatMessage")).toHaveLength(0);
@@ -586,6 +597,208 @@ describe("ChatInterface composition", () => {
     expect(submitted()).toEqual(["first"]);
   });
 
+  describe("a message stopped before the thread has it", () => {
+    const file = {
+      name: "a.csv",
+      path: "a.csv",
+      size: 1,
+      project: workspaceAssistantId("EvoScientist", TEST_PROJECT),
+    };
+    afterEach(() => {
+      mockThreadId = null;
+      vi.unstubAllGlobals();
+    });
+    // Inside `act`, which renders at its end only what isn't rendered at once:
+    // a key pressed in between would undo it.
+    const shows = (composer: HTMLTextAreaElement, text: string) =>
+      vi.waitFor(() => expect(composer.value).toBe(text));
+
+    it.each([
+      ["an open chat", "t-1"],
+      ["a new chat", null],
+    ])(
+      "comes back in %s with its files, ahead of the draft, and the queue goes on",
+      async (_where, threadId) => {
+        mockThreadId = threadId;
+        const { container } = renderChatInterface({
+          draftSeed: { text: "first", files: [file] },
+        });
+        const composer = container.querySelector("textarea")!;
+        const enter = (text: string) => {
+          fireEvent.change(composer, { target: { value: text } });
+          fireEvent.keyDown(composer, { key: "Enter" });
+        };
+        await act(async () => {});
+        enter("first");
+        act(() => stream.setLoading(true));
+        enter("second");
+        enter("third");
+        // Still being typed: the next word follows.
+        fireEvent.change(composer, { target: { value: "a " } });
+        fireEvent.click(
+          screen.getByRole("button", { name: "Stop generating" })
+        );
+        act(() => stream.setLoading(false));
+        act(() => {
+          stream.setLoading(true);
+          // A new chat gets its thread with the first run that isn't stopped.
+          if (!threadId) {
+            (stream.getOptions()?.onThreadId as (id: string) => void)("t-1");
+          }
+        });
+        // The run of "second" begins, on a thread that has no "first".
+        await act(async () => {
+          stream.emitMetadata();
+          await shows(composer, "first\n\na ");
+        });
+
+        expect(screen.getByLabelText("Attached files").textContent).toContain(
+          "a.csv"
+        );
+        expect(submitted()).toEqual([
+          expect.stringContaining("- a.csv"),
+          "second",
+        ]);
+        expect(screen.getByLabelText("Queued messages").textContent).toContain(
+          "third"
+        );
+      }
+    );
+
+    it("comes back with the one sent and stopped after it, in order", async () => {
+      mockThreadId = "t-1";
+      const { container } = renderChatInterface();
+      const composer = container.querySelector("textarea")!;
+      const shown: Message[] = [];
+      await act(async () => {});
+      for (const text of ["first", "second"]) {
+        fireEvent.change(composer, { target: { value: text } });
+        fireEvent.keyDown(composer, { key: "Enter" });
+        // The SDK shows what was sent at once.
+        const { messages } = stream.getSubmitCalls().at(-1)!.values as {
+          messages: Message[];
+        };
+        shown.push(...messages);
+        act(() => {
+          stream.setMessages([...shown]);
+          stream.setLoading(true);
+        });
+        fireEvent.click(
+          screen.getByRole("button", { name: "Stop generating" })
+        );
+        act(() => stream.setLoading(false));
+      }
+      // Spaces alone are no draft.
+      fireEvent.change(composer, { target: { value: " " } });
+
+      await act(() => shows(composer, "first\n\nsecond"));
+    });
+
+    // An upload shows a moment after it is done.
+    it("keeps a file that has just been uploaded", async () => {
+      mockThreadId = "t-1";
+      let uploaded!: (response: Response) => void;
+      const upload = new Promise<Response>((resolve) => (uploaded = resolve));
+      vi.stubGlobal(
+        "fetch",
+        vi.fn(() => upload)
+      );
+      const { container } = renderChatInterface();
+      const composer = container.querySelector("textarea")!;
+      await act(async () => {});
+      for (const text of ["first", "second"]) {
+        fireEvent.change(composer, { target: { value: text } });
+        fireEvent.keyDown(composer, { key: "Enter" });
+        act(() => stream.setLoading(true));
+      }
+      fireEvent.change(container.querySelector('input[type="file"]')!, {
+        target: { files: [new File(["x"], "b.csv")] },
+      });
+      fireEvent.click(screen.getByRole("button", { name: "Stop generating" }));
+      act(() => stream.setLoading(false));
+      act(() => stream.setLoading(true));
+
+      await act(async () => {
+        uploaded(Response.json({ files: [{ ...file, name: "b.csv" }] }));
+        await vi.waitFor(() =>
+          expect(toast.success).toHaveBeenCalledWith(
+            "1 file uploaded to the workspace."
+          )
+        );
+        stream.emitMetadata();
+        await shows(composer, "first");
+      });
+
+      expect(screen.getByLabelText("Attached files").textContent).toContain(
+        "b.csv"
+      );
+    });
+
+    it("leaves its files behind when another chat is opened", () => {
+      mockThreadId = "t-1";
+      renderChatInterface({ draftSeed: { text: "first", files: [file] } });
+      screen.getByLabelText("Attached files");
+      act(() => url.open("t-2"));
+      expect(screen.queryByLabelText("Attached files")).toBeNull();
+    });
+  });
+
+  // Send and Stop take each other's place, under the pointer.
+  describe("clicking twice", () => {
+    const click = (name: string, detail: number) =>
+      fireEvent.click(screen.getByRole("button", { name }), { detail });
+
+    it("on Send doesn't stop the run", () => {
+      const { container } = renderChatInterface();
+      fireEvent.change(container.querySelector("textarea")!, {
+        target: { value: "hi" },
+      });
+      click("Send message", 1);
+      act(() => {
+        stream.emitCreated();
+        stream.setLoading(true);
+      });
+      click("Stop generating", 2);
+      expect(stream.getStopCallCount()).toBe(0);
+
+      click("Stop generating", 3);
+      expect(stream.getStopCallCount()).toBe(1);
+    });
+
+    it("on Stop doesn't send what is in the composer", () => {
+      const { container } = renderChatInterface();
+      act(() => stream.setLoading(true));
+      fireEvent.change(container.querySelector("textarea")!, {
+        target: { value: "draft" },
+      });
+      click("Stop generating", 1);
+      act(() => stream.setLoading(false));
+      click("Send message", 2);
+      click("Send message", 3);
+      expect(stream.getSubmitCalls()).toHaveLength(0);
+
+      // As the keyboard does.
+      click("Send message", 0);
+      expect(stream.getSubmitCalls()).toHaveLength(1);
+    });
+
+    // In a browser it is Send again before the click is over: a form would
+    // take that click as its own and submit the draft.
+    it("on Stop once doesn't send it either", () => {
+      vi.spyOn(stream, "stop").mockImplementation(async () =>
+        flushSync(() => stream.setLoading(false))
+      );
+      const { container } = renderChatInterface();
+      act(() => stream.setLoading(true));
+      fireEvent.change(container.querySelector("textarea")!, {
+        target: { value: "draft" },
+      });
+      click("Stop generating", 1);
+      screen.getByRole("button", { name: "Send message" });
+      expect(stream.getSubmitCalls()).toHaveLength(0);
+    });
+  });
+
   it("keeps a queued message while the folder is being read again", () => {
     let readyNow = true;
     const { container } = renderChatInterface({
@@ -622,20 +835,14 @@ describe("ChatInterface composition", () => {
     act(() => {
       fireEvent.change(textarea!, { target: { value: "hello" } });
     });
-    const form = textarea!.closest("form");
-    expect(form).not.toBeNull();
-    const submitBtn = within(form as HTMLElement).getByRole("button", {
-      name: /send message/i,
-    });
+    const submitBtn = screen.getByRole("button", { name: /send message/i });
     expect(submitBtn.hasAttribute("disabled")).toBe(false);
 
     // Now flip to loading — the send button becomes a Stop button.
     act(() => {
       stream.setLoading(true);
     });
-    const stopBtn = within(form as HTMLElement).getByRole("button", {
-      name: /stop/i,
-    });
+    const stopBtn = screen.getByRole("button", { name: /stop/i });
     expect(stopBtn).toBeDefined();
   });
 
@@ -645,10 +852,7 @@ describe("ChatInterface composition", () => {
     act(() => {
       fireEvent.change(textarea!, { target: { value: "hi" } });
     });
-    const form = textarea!.closest("form");
-    act(() => {
-      fireEvent.submit(form!);
-    });
+    fireEvent.click(screen.getByRole("button", { name: "Send message" }));
     const calls = stream.getSubmitCalls();
     expect(calls).toHaveLength(1);
     const body = calls[0].values as { messages: Array<{ content: string }> };
@@ -668,22 +872,19 @@ describe("ChatInterface composition", () => {
   });
 
   it("stops loading and re-enables the composer when the SDK settles", () => {
-    const { container } = renderChatInterface();
+    renderChatInterface();
     act(() => {
       stream.setLoading(true);
     });
     // The composer submit-slot is a Stop button.
-    const form = container.querySelector("form")!;
-    expect(
-      within(form).queryByRole("button", { name: /stop/i })
-    ).not.toBeNull();
+    expect(screen.queryByRole("button", { name: /stop/i })).not.toBeNull();
 
     act(() => {
       stream.setLoading(false);
     });
     // Back to a Send button — but disabled because the textarea is empty.
     expect(
-      within(form).queryByRole("button", { name: /send message/i })
+      screen.queryByRole("button", { name: /send message/i })
     ).not.toBeNull();
   });
 
@@ -2233,9 +2434,9 @@ describe("ChatInterface composition", () => {
       const textarea = typeInComposer(container, "/paper-writing ");
       await waitFor(() =>
         expect(
-          container
-            .querySelector("form")!
-            .querySelector('[data-slot="composer-chip"]')?.textContent
+          container.querySelector(
+            '.mobile-composer [data-slot="composer-chip"]'
+          )?.textContent
         ).toBe("paper-writing")
       );
       fireEvent.change(textarea, { target: { value: "/mo" } });
@@ -2367,9 +2568,9 @@ describe("ChatInterface composition", () => {
     // The composer's own chips (a queued message's are in its row).
     const chips = (container: HTMLElement) =>
       [
-        ...container
-          .querySelector("form")!
-          .querySelectorAll('[data-slot="composer-chip"]'),
+        ...container.querySelectorAll(
+          '.mobile-composer [data-slot="composer-chip"]'
+        ),
       ].map((c) => c.textContent);
     const write = (textarea: HTMLTextAreaElement, text: string) => {
       act(() => textarea.focus());
@@ -2475,7 +2676,7 @@ describe("ChatInterface composition", () => {
       const textarea = container.querySelector("textarea")!;
       expect(textarea.className.split(" ")).toContain("focus:ring-0");
       expect(
-        container.querySelector("form")!.parentElement!.className
+        container.querySelector(".mobile-composer")!.parentElement!.className
       ).toContain("focus-within:ring-2");
     });
 
@@ -2830,7 +3031,11 @@ describe("ChatInterface composition", () => {
       expect(classes(textarea)).toContain("pl-0");
       expect(classes(row)).toContain("pl-3.5");
       expect(
-        classes(container.querySelector('form [data-slot="composer-chip"]')!)
+        classes(
+          container.querySelector(
+            '.mobile-composer [data-slot="composer-chip"]'
+          )!
+        )
       ).toContain("mr-2");
       act(() => textarea.blur());
       expect(fireEvent.mouseDown(row)).toBe(false);

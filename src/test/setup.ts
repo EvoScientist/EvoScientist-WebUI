@@ -63,4 +63,6 @@ if (
 
 afterEach(() => {
   cleanup();
+  // No test sees what an earlier one stored: a run that it stopped, say.
+  if (typeof window !== "undefined") localStorage.clear();
 });

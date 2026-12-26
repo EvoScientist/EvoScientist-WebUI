@@ -8,6 +8,7 @@ import {
   useRef,
   useState,
 } from "react";
+import { flushSync } from "react-dom";
 import {
   useStream,
   type UseStreamOptions,
@@ -85,7 +86,7 @@ import {
   type ThreadFolders,
 } from "@/lib/threadBinding";
 import { cancelActiveRuns } from "@/lib/threadLifecycle";
-import { extractStringFromMessageContent } from "@/app/utils/utils";
+import { noteStoppedRuns, stoppedRuns, type RunRef } from "@/lib/stoppedRuns";
 
 export type StateType = {
   messages: Message[];
@@ -212,14 +213,33 @@ const sentId = (kwargs: ListedRun["kwargs"]) =>
 /** A run that Stop here ends, known by its id or by what it was sent: it has no
  *  id until the server has named it, and never gets one if the connection breaks
  *  before that. The SDK then sends the request again, which makes another run. */
-type StreamedRun = { id?: string; sent?: string };
+type StreamedRun = RunRef & {
+  /** For the composer, if the thread never gets what was sent. */
+  text?: string;
+  /** Whether Stop was pressed here since it was sent. */
+  stopped?: boolean;
+};
 
 const isOneOf = (
-  runs: StreamedRun[],
+  runs: RunRef[],
   { run_id, kwargs }: { run_id: string; kwargs?: ListedRun["kwargs"] }
 ) => {
   const sent = sentId(kwargs);
   return runs.some((run) => run.id === run_id || (sent && run.sent === sent));
+};
+
+/** An abort, as the SDK knows it. Thrown by one of its callbacks, it ends the
+ *  run there: its name says that nothing failed. As the reason to give a read
+ *  up, its message keeps the SDK from making the read four more times. */
+const abortError = () => new DOMException("AbortError", "AbortError");
+
+/** The stopped runs whose message isn't among those `saved` in the thread.
+ *  Also forgets the text of every run whose message is. */
+const unsavedOf = (runs: StreamedRun[], saved: Message[]) => {
+  for (const run of runs) {
+    if (saved.some(({ id }) => id === run.sent)) run.text = undefined;
+  }
+  return runs.filter(({ text, stopped }) => stopped && text);
 };
 
 function hasActionableInterrupt(i: unknown): boolean {
@@ -272,14 +292,19 @@ function projectGoneMessage(back: boolean, newChat: boolean): string {
     : `${gone} Your message is back in the composer.`;
 }
 
+/** Puts texts that weren't sent back in the composer, in their order, with what
+ *  was queued after them unless `queueGoesOn`. False: the first did not come
+ *  back, and a notice shows it instead. */
+type HandBack = (texts: string[], queueGoesOn?: boolean) => boolean | void;
+
 /** Payload handed to `onThreadUnavailable` when the open thread is gone. */
 export interface ThreadUnavailableInfo {
   /** The thread the URL pointed at when the backend reported it missing. */
   threadId: string;
   /**
    * Text of the message whose submit triggered the 404 (the thread vanished
-   * between page load and send), or null when the 404 came from the initial
-   * history fetch and nothing was pending.
+   * between page load and send). Null when nothing was pending (the 404 came
+   * from the initial history fetch), or the composer has dealt with the text.
    */
   unsentMessage: string | null;
 }
@@ -424,21 +449,11 @@ export function useChat({
     });
     return () => controller.abort();
   }, [client, threadId, metaRereads]);
-  // Id of the human message the most recent `sendMessage` submitted. If the
-  // submit fails with a thread-gone 404, this is the message that never made
-  // it and should be handed back to the user.
-  const lastSubmittedHumanIdRef = useRef<string | null>(null);
-  // A goal request sends no message: the /goal text it came from, until
-  // the backend has made its run.
-  const unsentGoalRef = useRef<string | null>(null);
   // The runs this page streamed, the latest first, and those whose pause it
   // answered.
   const streamedRunsRef = useRef<StreamedRun[]>([]);
-  // Those up to the last Stop, noted when the next run is sent. If that one
-  // never starts, what they left waiting is still there.
-  const stoppedRunsRef = useRef<StreamedRun[]>([]);
-  // The run that wrote the state which the follow-up poll read last: a pause
-  // in it is this run's.
+  // What wrote the state that the follow-up poll read last: a run's id, or the
+  // time of a terminal's turn. A pause in that state is the writer's.
   const writerRef = useRef<string>(undefined);
   // Settles when the stream of the latest run sent here has ended.
   const submissionRef = useRef(Promise.resolve());
@@ -518,35 +533,39 @@ export function useChat({
       ? goalSupported
       : false;
 
-  // A message the backend refused before running it goes back to the
-  // composer, which registers how (`setRefusalHandler`).
-  // The handler answers false when the text did not come back (a /goal
-  // command that would be glued onto other text there).
-  const refusalHandlerRef = useRef<((text: string) => boolean | void) | null>(
-    null
-  );
-  const setRefusalHandler = useCallback(
-    (handler: ((text: string) => boolean | void) | null) => {
-      refusalHandlerRef.current = handler;
-    },
-    []
-  );
-  // The message the latest send submitted, if the stream still ends on it:
-  // the one a gone thread leaves unsent.
+  // A message the backend refused before running it, or whose run was stopped
+  // before that, goes back to the composer, which registers how.
+  const refusalHandlerRef = useRef<HandBack | null>(null);
+  const setRefusalHandler = useCallback((handler: HandBack | null) => {
+    refusalHandlerRef.current = handler;
+  }, []);
+  // What the latest run was sent, if the backend refused it: in the chat, nothing
+  // follows the message. A goal has none there, and no text here once it was
+  // carried out.
   const takeUnsentMessage = (): string | null => {
-    const last = streamRef.current.messages.at(-1);
-    const unsentMessage =
-      last &&
-      last.type === "human" &&
-      last.id != null &&
-      last.id === lastSubmittedHumanIdRef.current
-        ? extractStringFromMessageContent(last).trim() || null
-        : null;
-    const goalText = unsentGoalRef.current;
-    lastSubmittedHumanIdRef.current = null;
-    unsentGoalRef.current = null;
-    return unsentMessage ?? goalText;
+    const [latest] = streamedRunsRef.current;
+    if (!latest?.text) return null;
+    const { sent, text } = latest;
+    latest.text = undefined;
+    const followed = streamRef.current.messages.slice(0, -1);
+    return followed.some(({ id }) => id === sent) ? null : text;
   };
+  // What stopped runs were sent goes back to the composer, and out of the chat,
+  // if it isn't among those `saved` in the thread once the runs are over. Flush
+  // it after a read (an effect can't): a key pressed before the text shows
+  // would undo it.
+  const [returnedIds, setReturnedIds] = useState<Message["id"][]>([]);
+  const returnUnsaved = useCallback((runs: StreamedRun[], saved: Message[]) => {
+    // In the order in which they were sent: `runs` has the latest first.
+    const unsaved = unsavedOf(runs, saved).reverse();
+    if (unsaved.length === 0) return;
+    refusalHandlerRef.current?.(
+      unsaved.map(({ text }) => text!),
+      true
+    );
+    setReturnedIds((ids) => [...ids, ...unsaved.map(({ sent }) => sent)]);
+    for (const run of unsaved) run.text = undefined;
+  }, []);
 
   // The thread a refused first message made holds nothing and is bound to a
   // project the backend no longer serves: delete it, so it doesn't come back
@@ -610,7 +629,7 @@ export function useChat({
     }
     const handBack = refusalHandlerRef.current;
     const inComposer =
-      unsent !== null && handBack !== null && handBack(unsent) !== false;
+      unsent !== null && handBack !== null && handBack([unsent]) !== false;
     toast.error(projectGoneMessage(inComposer, false));
   };
 
@@ -649,11 +668,8 @@ export function useChat({
     reconnectOnMount: true,
     threadId: threadId ?? null,
     onThreadId: (id) => {
-      // Stop came before the chat had a thread: nothing is sent. The SDK takes
-      // this for its own abort, so no failure is reported.
-      if (userAbortedRef.current) {
-        throw new DOMException("Stopped", "AbortError");
-      }
+      // Stop came before the chat had a thread: nothing is sent.
+      if (userAbortedRef.current) throw abortError();
       // The thread a new chat's first run made: the run's project is that
       // thread's until its metadata is read.
       const sent = sentInRef.current;
@@ -662,7 +678,8 @@ export function useChat({
         sentInRef.current = pinned;
         setSentIn(pinned);
       }
-      void setThreadId(id);
+      // The chat may have been left meanwhile; its message still runs.
+      if (mountedRef.current) void setThreadId(id);
     },
     defaultHeaders: { "x-auth-scheme": "langsmith" },
     // NOTE: do NOT set `throttle: <ms>` here. The SDK's `throttle` option
@@ -687,11 +704,7 @@ export function useChat({
     // without this the user only sees React's generic "An internal error
     // occurred" and has to dig into the server log to learn that, e.g., a
     // model provider returned a quota error.
-    onFinish: () => {
-      lastSubmittedHumanIdRef.current = null;
-      unsentGoalRef.current = null;
-      onHistoryRevalidate?.();
-    },
+    onFinish: () => onHistoryRevalidate?.(),
     onError: (error, run) => {
       const stopped = isStoppedRunError(error);
       // Also for a chat that was left: it would join the run when opened
@@ -702,13 +715,9 @@ export function useChat({
       // Chat); the user has moved on, so nothing here applies any more.
       if (!mountedRef.current) return;
       onHistoryRevalidate?.();
-      if (stopped) {
-        // Another client's stop (this page's own ends the stream first): the
-        // run is over, as in `onFinish`, and nothing went wrong.
-        lastSubmittedHumanIdRef.current = null;
-        unsentGoalRef.current = null;
-        return;
-      }
+      // Another client's stop (this page's own ends the stream first): the run
+      // is over, as in `onFinish`, and nothing went wrong.
+      if (stopped) return;
       if (isMissingThreadOrAssistantError(error) && !threadId) {
         // With no thread in the URL, a "Thread with ID … not found" can only
         // be a late history-fetch rejection for a thread we already left
@@ -722,8 +731,6 @@ export function useChat({
         // The thread is bound to another project or run folder than its
         // metadata says: read the projects again (runs wait until they are
         // in) and say why it refused.
-        lastSubmittedHumanIdRef.current = null;
-        unsentGoalRef.current = null;
         void refreshProjects();
         toast.error(formatStreamError(error));
         return;
@@ -751,7 +758,9 @@ export function useChat({
         void refreshProjects();
         const handBack = refusalHandlerRef.current;
         const inComposer =
-          unsent !== null && handBack !== null && handBack(unsent) !== false;
+          unsent !== null && handBack !== null && handBack([unsent]) !== false;
+        // Handed to the composer, the text is dealt with there.
+        const unsentMessage = handBack !== null ? null : unsent;
         // Only a 404 means the thread is gone; any other failure to check
         // keeps the conversation. One toast, for what the check found.
         void assistantIsMissing(client, refusedOn).then((missing) => {
@@ -765,10 +774,9 @@ export function useChat({
             return;
           }
           if (!missing) {
-            // Handed to the composer, the text is dealt with there.
             reportThreadUnavailable(
               refusedOn as string,
-              handBack !== null ? null : unsent,
+              unsentMessage,
               inComposer
             );
             return;
@@ -781,8 +789,7 @@ export function useChat({
             dropRefusedThread(refusedOn);
             const handled = onThreadUnavailable({
               threadId: refusedOn,
-              // In the composer already, it goes along with the draft.
-              unsentMessage: inComposer ? null : unsent,
+              unsentMessage,
             });
             if (handled === false) return;
             const back =
@@ -800,8 +807,6 @@ export function useChat({
         reportThreadUnavailable(threadId);
         return;
       }
-      lastSubmittedHumanIdRef.current = null;
-      unsentGoalRef.current = null;
       const hint =
         run?.run_id && modelHintRef.current.threadGraph === CHAT_GRAPH_ID
           ? pinnedModelHint(modelHintRef.current)
@@ -819,17 +824,31 @@ export function useChat({
       };
       toast.error(text, Object.keys(options).length > 0 ? options : undefined);
     },
-    // The backend made the run, so a goal request was not refused.
     onCreated: (run) => {
       const [latest] = streamedRunsRef.current;
       streamedRunsRef.current[0] = { ...latest, id: run.run_id };
-      unsentGoalRef.current = null;
+      onHistoryRevalidate?.();
       // Stop came before the run had an id.
       if (userAbortedRef.current) {
         cancelStreamedRuns(run.thread_id, run.run_id);
         streamRef.current.stop();
+        throw abortError();
       }
-      onHistoryRevalidate?.();
+    },
+    onMetadataEvent: async () => {
+      // The run begins, so those stopped before it are over.
+      const before = unsavedOf(streamedRunsRef.current.slice(1), []);
+      if (before.length === 0) return;
+      try {
+        const { values } = await client.threads.getState<StateType>(
+          threadIdRef.current!,
+          undefined,
+          { signal: pollRef.current?.signal }
+        );
+        flushSync(() => returnUnsaved(before, values.messages ?? []));
+      } catch {
+        // The poll that follows the run tries again.
+      }
     },
     onCustomEvent: (data, options) => {
       // A fallback chain emits several notices (failed → falling back →
@@ -859,6 +878,9 @@ export function useChat({
           goalEvent.type === "goal_state" &&
           goalEvent.change !== "drafting"
         ) {
+          // It was carried out, so its text isn't sent again.
+          const [latest] = streamedRunsRef.current;
+          if (latest) latest.text = undefined;
           refreshGoal(threadIdRef.current);
         }
         return;
@@ -993,13 +1015,14 @@ export function useChat({
   // project's key. Reads only refs and stable setters, so one instance
   // serves every render.
   const startRun = useCallback((): string | null => {
-    if (userAbortedRef.current) {
-      stoppedRunsRef.current = streamedRunsRef.current;
+    // Of what was sent before, only what was stopped can still come back.
+    for (const run of streamedRunsRef.current) {
+      if (!run.stopped) run.text = undefined;
     }
     streamedRunsRef.current = [{}, ...streamedRunsRef.current];
     userAbortedRef.current = false;
     setRunStopped(false);
-    pollRef.current?.abort();
+    pollRef.current?.abort(abortError());
     const run = runStateRef.current;
     const key =
       run.binding.kind === "open" || run.binding.kind === "unbound"
@@ -1159,6 +1182,7 @@ export function useChat({
   useEffect(() => {
     // Stop can come before the page knows the thread of a new chat.
     if (isNewChatThread(threadId)) return;
+    streamedRunsRef.current = [];
     userAbortedRef.current = false;
     setRunStopped(false);
     setResolvedInterruptKey(null);
@@ -1310,6 +1334,8 @@ export function useChat({
       setFetchedThreadId(null);
       setResolvedInterruptKey(null);
       setSettledThreadId(null);
+      // Stop came before the chat had a thread: nothing was sent.
+      returnUnsaved(streamedRunsRef.current, []);
       return;
     }
     const loading = stream.isLoading;
@@ -1331,10 +1357,13 @@ export function useChat({
     // plus its approval interrupt. Either way we backfill from thread state
     // (the same data a thread-switch re-fetch would pull in).
     const baseline = stream.messages.length;
-    pollRef.current?.abort();
+    pollRef.current?.abort(abortError());
     const poll = new AbortController();
     pollRef.current = poll;
     let listed = !!fetchedInterrupt;
+    // Set once the stopped runs are listed as over: the next read of the state
+    // tells what they saved.
+    let over = false;
     let tries = 1;
     let waits = 0;
     const MAX_TRIES = 15;
@@ -1365,12 +1394,24 @@ export function useChat({
           }>,
         ]);
         if (poll.signal.aborted) return;
-        writerRef.current = state.metadata?.run_id;
+        // A terminal's turn has no run id: it goes by when it wrote the state.
+        const writerId = state.metadata?.run_id ?? state.created_at ?? "";
+        writerRef.current = writerId;
         applyGoalRead(goalRead, threadId, state.values);
-        const msgs = pickThreadMessages(
-          state.values?.messages,
-          threadRecord.values?.messages
-        );
+        const saved = state.values?.messages ?? [];
+        if (over) {
+          flushSync(() => returnUnsaved(streamedRunsRef.current, saved));
+        }
+        // Until then, an unsaved message stays in the chat: what was read
+        // doesn't have it.
+        const unsaved = unsavedOf(streamedRunsRef.current, saved);
+        const msgs =
+          unsaved.length > 0
+            ? null
+            : pickThreadMessages(
+                state.values?.messages,
+                threadRecord.values?.messages
+              );
         const pending = latestTaskInterrupt(state.tasks);
         const stillPending = Array.isArray(state.next) && state.next.length > 0;
         const safePending = normalizePendingInterrupt(pending);
@@ -1433,9 +1474,22 @@ export function useChat({
         // state, not with it: an older run could otherwise vouch for the
         // approval of one started in between.
         const runs: ListedRun[] =
-          paused || liveInterruptKey || userAbortedRef.current
+          paused ||
+          liveInterruptKey ||
+          userAbortedRef.current ||
+          unsaved.length > 0
             ? await client.runs.list(threadId)
             : [];
+        // It can be further back than the ten runs listed: all that a sub-agent
+        // asks for is in the state of the run that called it.
+        const writer: ListedRun | undefined =
+          runs.find(({ run_id }) => run_id === writerId) ??
+          (paused && state.metadata?.run_id
+            ? await client.runs.get(threadId, writerId).catch((error) => {
+                if (getHttpStatus(error) === 404) return undefined;
+                throw error;
+              })
+            : undefined);
         if (poll.signal.aborted) return;
         const queued = runs.some(({ status }) => status === "pending");
         const running = runs.find(({ status }) => status === "running");
@@ -1443,8 +1497,18 @@ export function useChat({
         const last: ListedRun | undefined =
           running ??
           runs.reduce((a, b) => (b.updated_at > a.updated_at ? b : a), runs[0]);
-        const writerId = state.metadata?.run_id ?? "";
-        const writer = runs.find(({ run_id }) => run_id === writerId);
+        if (
+          unsaved.length > 0 &&
+          !runs.some(
+            (run) =>
+              ["pending", "running"].includes(run.status) &&
+              isOneOf(unsaved, run)
+          )
+        ) {
+          // They may have been saved since the state was read.
+          over = true;
+          return attempt(works ? undefined : last?.run_id);
+        }
         if (last !== writer && !works && last?.run_id !== ended) {
           // The last run may have replaced the state since it was read.
           return attempt(last?.run_id);
@@ -1452,7 +1516,7 @@ export function useChat({
         // What waits is up to the run that wrote the state, and to those that
         // answered it since. A message's run writes a state first of all: one
         // that hasn't was cancelled in the queue, or failed to start. A writer
-        // that isn't listed was a terminal's turn, or a run that the server lost
+        // that isn't found was a terminal's turn, or a run that the server lost
         // when it was killed: how that ended can't be told.
         const since = writer?.updated_at ?? state.created_at ?? "";
         const turn = [
@@ -1465,7 +1529,7 @@ export function useChat({
             .map(({ run_id, status }) => ({ run_id, status })),
         ];
         const statuses = new Set(turn.map(({ status }) => status));
-        if (last && !queued) {
+        if (!queued) {
           // Once this page streamed none of those, what waits is no longer ours
           // to hide. A run at work may not have replaced the state yet.
           const replaced = !running || writer === running;
@@ -1481,9 +1545,13 @@ export function useChat({
             if (!waiting) setResolvedInterruptKey(liveInterruptKey);
           }
         }
+        const stopped = [
+          ...streamedRunsRef.current.filter((run) => run.stopped),
+          // Stopped on an earlier page, gone before it had closed their pause.
+          ...stoppedRuns(),
+        ];
         const stoppedHere =
-          userAbortedRef.current ||
-          turn.some((r) => isOneOf(stoppedRunsRef.current, r));
+          userAbortedRef.current || turn.some((r) => isOneOf(stopped, r));
         setRunStopped(
           stoppedHere ||
             (statuses.has("interrupted") && !statuses.has("running"))
@@ -1517,9 +1585,9 @@ export function useChat({
     };
     if (!loading) void attempt();
     return () => {
-      // A stop is seen through even when the chat is left: opened again, it
-      // would take the approval for one that waits.
-      if (!userAbortedRef.current) poll.abort();
+      // A stop is seen through even when the chat is left: other clients would
+      // take the approval for one that waits.
+      if (!userAbortedRef.current) poll.abort(abortError());
       // By then the stream's end has started another poll, unless this is the
       // chat being left.
       else if (loading) {
@@ -1596,7 +1664,11 @@ export function useChat({
   // ChatMessage render) see a slightly-lagged messages list under bursts, but
   // the actual displayed content catches up within one animation frame in
   // practice.
-  const messages = useDeferredValue(rawMessages);
+  const deferredMessages = useDeferredValue(rawMessages);
+  const messages = useMemo(
+    () => deferredMessages.filter(({ id }) => !returnedIds.includes(id)),
+    [deferredMessages, returnedIds]
+  );
 
   // The run's config carries only the thread's model (pinned here when it
   // has none yet, see `modelForRun`; called only when a run is sent). The
@@ -1644,9 +1716,11 @@ export function useChat({
       );
       retryTracker.reset();
       const newMessage: Message = { id: uuidv4(), type: "human", content };
-      streamedRunsRef.current[0].sent = newMessage.id;
-      lastSubmittedHumanIdRef.current = newMessage.id ?? null;
-      unsentGoalRef.current = null;
+      streamedRunsRef.current[0] = {
+        sent: newMessage.id,
+        // A report is not the user's to send again.
+        text: mode === "thread" ? content : undefined,
+      };
       thinkingClock.runStarting();
       submissionRef.current = streamRef.current.submit(
         { messages: [newMessage], goal_request: null },
@@ -1714,7 +1788,7 @@ export function useChat({
     (request: GoalRequest, text?: string): boolean => {
       if (goalsHere !== true || !canRunNow()) return false;
       const key = startRun();
-      streamedRunsRef.current[0].sent = request.id;
+      streamedRunsRef.current[0] = { sent: request.id, text: text?.trim() };
       lastRunModeRef.current = "thread";
       goalEventKeysRef.current = new Set();
       setFetchedInterrupt(undefined);
@@ -1725,8 +1799,6 @@ export function useChat({
         interruptValueKey(coerceInterrupt(streamRef.current.interrupt))
       );
       retryTracker.reset();
-      lastSubmittedHumanIdRef.current = null;
-      unsentGoalRef.current = text?.trim() || null;
       thinkingClock.runStarting();
       submissionRef.current = streamRef.current.submit(
         { messages: [], goal_request: request },
@@ -1772,8 +1844,6 @@ export function useChat({
       setFetchedThreadId(null);
       setResolvedInterruptKey(null);
       retryTracker.reset();
-      lastSubmittedHumanIdRef.current = null;
-      unsentGoalRef.current = null;
       thinkingClock.runStarting();
       submissionRef.current = streamRef.current.submit(null, {
         command: { resume: value },
@@ -1806,13 +1876,14 @@ export function useChat({
   const abortRun = useCallback(() => {
     userAbortedRef.current = true;
     setRunStopped(true);
-    const [latest] = streamedRunsRef.current;
+    const streamed = streamedRunsRef.current;
+    noteStoppedRuns(streamed.filter((run) => !run.stopped));
+    for (const run of streamed) run.stopped = true;
+    const [latest] = streamed;
     if (threadId) cancelStreamedRuns(threadId, latest?.id);
     // The server may have the run already, so giving up the request wouldn't
     // end it: `onCreated` does, once the run has an id.
     if (latest && !latest.id) return;
-    lastSubmittedHumanIdRef.current = null;
-    unsentGoalRef.current = null;
     retryTracker.reset();
     streamRef.current.stop();
   }, [cancelStreamedRuns, retryTracker, threadId]);
@@ -1891,7 +1962,10 @@ export function useChat({
     // calls: the run was stopped, or the server confirmed the thread is not
     // busy with no approval pending. Drives "stopped" instead of a spinner.
     runSettled: !!threadId && !stream.isLoading && settled,
-    isThreadLoading: stream.isThreadLoading,
+    // The SDK loads a new chat's history once a run in it has ended well: what
+    // is on the page stays there meanwhile. In an opened chat, nothing can be
+    // sent before its history is in.
+    isThreadLoading: stream.isThreadLoading && sentIn?.threadId !== threadId,
     /** The graph the open thread runs on. */
     threadGraph,
 
@@ -1908,7 +1982,7 @@ export function useChat({
     canSend,
     /** Every run path checks this first, at the moment it acts. */
     canRunNow,
-    /** Where a refused message goes back to: the composer. */
+    /** Where a refused or stopped message goes back to: the composer. */
     setRefusalHandler,
     interrupt,
     /** Whether the server says the run behind `interrupt` ended by pausing on

@@ -335,10 +335,10 @@ describe("/goal in useChat", () => {
     });
   });
 
-  // A goal request sends no message, so a run the backend refuses hands
-  // back the /goal text it was sent for (W02's fold), until the backend has
-  // made the run.
-  describe("a refused goal request", () => {
+  // A goal request sends no message, so a run that is refused or stopped
+  // hands back the /goal text it was sent for (W02's fold), until the request
+  // is carried out.
+  describe("a refused or stopped goal request", () => {
     const REQUEST = {
       kind: "create" as const,
       id: "0123456789abcdef0123456789abcdef",
@@ -358,10 +358,43 @@ describe("/goal in useChat", () => {
       act(() => {
         stream.emitError(new Error(REFUSED));
       });
-      expect(handBack).toHaveBeenCalledWith("/goal write the report");
+      expect(handBack).toHaveBeenCalledWith(["/goal write the report"]);
     });
 
-    it("hands back nothing once the backend made the run", async () => {
+    // The backend refuses a project it doesn't serve once it made the run.
+    it.each([
+      ["before", [["/goal write the report"]], undefined],
+      ["after", [], "resumed"],
+    ])(
+      "whose run fails %s it is carried out hands back %j",
+      async (_when, handedBack, change) => {
+        const { result } = await renderWithGoals();
+        const handBack = vi.fn();
+        act(() => {
+          result.current.setRefusalHandler(handBack);
+        });
+        act(() => {
+          result.current.sendGoalRequest(REQUEST, "/goal write the report");
+        });
+        act(() => {
+          stream.emitCreated();
+          if (change) stream.emitCustomEvent({ type: "goal_state", change });
+          stream.emitError(
+            Object.assign(new Error("refused"), {
+              name: "ProjectNotServedError",
+            })
+          );
+        });
+        expect(handBack.mock.calls.flat()).toEqual(handedBack);
+      }
+    );
+
+    // Its run may go on for long: a resumed goal is worked on right away.
+    it.each([
+      ["drafting", ["/goal write the report"]],
+      ["resumed", []],
+    ])("stopped once it is %s hands back %j", async (change, handedBack) => {
+      route.threadId = "t-1";
       const { result } = await renderWithGoals();
       const handBack = vi.fn();
       act(() => {
@@ -369,14 +402,21 @@ describe("/goal in useChat", () => {
       });
       act(() => {
         result.current.sendGoalRequest(REQUEST, "/goal write the report");
+        stream.setLoading(true);
       });
       act(() => {
         stream.emitCreated();
+        stream.emitCustomEvent({ type: "goal_state", change });
       });
-      act(() => {
-        stream.emitError(new Error(REFUSED));
-      });
-      expect(handBack).not.toHaveBeenCalled();
+      act(() => result.current.abortRun());
+      act(() => stream.setLoading(false));
+      await waitFor(() =>
+        expect(getActiveMockClient().runs.list).toHaveBeenCalled()
+      );
+      await act(async () => {});
+      expect(handBack.mock.calls.flatMap(([texts]) => texts)).toEqual(
+        handedBack
+      );
     });
   });
 
