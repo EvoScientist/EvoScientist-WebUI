@@ -1,5 +1,13 @@
 // @vitest-environment jsdom
-import { beforeAll, beforeEach, describe, expect, it, vi } from "vitest";
+import {
+  afterEach,
+  beforeAll,
+  beforeEach,
+  describe,
+  expect,
+  it,
+  vi,
+} from "vitest";
 import {
   act,
   fireEvent,
@@ -16,13 +24,17 @@ import {
 } from "@/test/mockProjects";
 import type { ProjectsContextValue } from "@/providers/ProjectsProvider";
 import { ProjectDialogsContext } from "@/providers/projectDialogsContext";
+import { setThreadAutoApprove } from "@/lib/autoApprove";
 
 const OTHER = "/srv/projB";
 
+// The open thread; the other values in the address are never set here.
+const url = vi.hoisted(() => ({ threadId: null as string | null }));
 vi.mock("nuqs", async () => {
   const react = await import("react");
   return {
-    useQueryState: () => react.useState<string | null>(null),
+    useQueryState: (key: string) =>
+      react.useState(key === "threadId" ? url.threadId : null),
   };
 });
 
@@ -338,6 +350,10 @@ describe("ThreadList by project", () => {
     lists.all = [];
     lists.scopes = [];
   });
+  afterEach(() => {
+    url.threadId = null;
+    setThreadAutoApprove("a-9", false);
+  });
 
   it("opens the current project and reads no closed one", () => {
     renderList(<ThreadList onThreadSelect={vi.fn()} />, two());
@@ -383,6 +399,26 @@ describe("ThreadList by project", () => {
     // Opened, the project doesn't list it a second time.
     fireEvent.click(screen.getByRole("button", { name: /^projB/ }));
     expect(screen.getAllByText("Which split?")).toHaveLength(1);
+  });
+
+  it.each([
+    ["not while auto-approve answers it", false, 0],
+    ["when auto-approve leaves it to the user", true, 1],
+  ])("lists the open thread %s", (_name, needsUserInput, count) => {
+    url.threadId = "a-9";
+    setThreadAutoApprove("a-9", true);
+    lists.interrupted = [
+      thread({ id: "a-9", status: "interrupted", needsUserInput }),
+    ];
+    const onInterruptCountChange = vi.fn();
+    renderList(
+      <ThreadList
+        onThreadSelect={vi.fn()}
+        onInterruptCountChange={onInterruptCountChange}
+      />,
+      two()
+    );
+    expect(onInterruptCountChange).toHaveBeenLastCalledWith(count);
   });
 
   it("leaves out waiting threads of folders that aren't projects", () => {

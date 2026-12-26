@@ -47,12 +47,7 @@ import {
   DynamicWorkflowTrigger,
 } from "@/app/components/DynamicWorkflowPanel";
 import { useCollapseAgentActions } from "@/lib/uiSettings";
-import {
-  approvalSurface,
-  buildToolApprovalResume,
-  interruptIdOf,
-  keyedResume,
-} from "@/lib/hitl";
+import { approvalSurface, interruptIdOf, keyedResume } from "@/lib/hitl";
 import { InterruptApprovalFallback } from "@/app/components/InterruptApprovalFallback";
 import {
   AskUserInterrupt,
@@ -129,6 +124,7 @@ import {
   saveThreadSubAgentSteps,
 } from "@/lib/subAgentStepsStore";
 import { useAutoApproveInterrupt } from "@/app/hooks/useAutoApproveInterrupt";
+import { useApprovalAnswers } from "@/app/hooks/useApprovalAnswers";
 import { useApprovalPolicy } from "@/app/hooks/useApprovalPolicy";
 import { useProjects } from "@/providers/ProjectsProvider";
 import { findProject, projectHandle } from "@/lib/projects";
@@ -2155,6 +2151,32 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       requestAnimationFrame(() => textareaRef.current?.focus());
     }, []);
 
+    const interruptId = useMemo(() => interruptIdOf(interrupt), [interrupt]);
+
+    // Ordered list of pending tool-approval requests from the interrupt. We hand
+    // ChatMessage the ORDER (not a name-keyed map) so two calls to the same tool
+    // in one turn (e.g. two `execute`) each bind to their OWN request/args instead
+    // of both collapsing onto the last one. `Array.isArray` guards a malformed
+    // payload — a non-array `action_requests` here would otherwise throw and blank
+    // the whole page.
+    const actionRequests: ActionRequest[] = useMemo(() => {
+      const raw =
+        interrupt?.value && (interrupt.value as any)["action_requests"];
+      return Array.isArray(raw) ? (raw as ActionRequest[]) : [];
+    }, [interrupt]);
+
+    const {
+      answers: approvalAnswers,
+      byHand: answeredByHand,
+      answer: answerApproval,
+    } = useApprovalAnswers({
+      interrupt,
+      requests: actionRequests,
+      // A stream can close before its run is over: then the server has to tell.
+      underway: isLoading || pauseConfirmed === null,
+      resumeInterrupt,
+    });
+
     // Auto-approve: when enabled, approve any pending tool-execution interrupt
     // for the rest of this conversation (each interrupt is handled once,
     // keyed by interruptValueKey; the isLoading gate avoids the SDK-swallowed
@@ -2181,10 +2203,9 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       isLoading,
       resetKey: threadId,
       policy: approvalPolicy,
+      answers: answeredByHand,
       canResumeNow: canRunNow,
     });
-
-    const interruptId = useMemo(() => interruptIdOf(interrupt), [interrupt]);
 
     // ask_user: the agent is asking the user structured questions.
     const askUserQuestions = useMemo<AskUserQuestion[] | null>(() => {
@@ -2210,18 +2231,6 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       resumeInterrupt(keyedResume(interruptId, { status: "cancelled" }));
     }, [resumeInterrupt, interruptId]);
 
-    // Ordered list of pending tool-approval requests from the interrupt. We hand
-    // ChatMessage the ORDER (not a name-keyed map) so two calls to the same tool
-    // in one turn (e.g. two `execute`) each bind to their OWN request/args instead
-    // of both collapsing onto the last one. `Array.isArray` guards a malformed
-    // payload — a non-array `action_requests` here would otherwise throw and blank
-    // the whole page.
-    const actionRequests: ActionRequest[] = useMemo(() => {
-      const raw =
-        interrupt?.value && (interrupt.value as any)["action_requests"];
-      return Array.isArray(raw) ? (raw as ActionRequest[]) : [];
-    }, [interrupt]);
-
     // True while the policy is being asked or the interrupt will resume on its
     // own — the cards stay collapsed instead of flashing open for a moment.
     const approvalAutoResolves =
@@ -2240,12 +2249,6 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
       !canSend ||
       approvalPolicy.checking ||
       (approvalAutoResolves && !pauseConfirmed);
-
-    const resumeToolApproval = useCallback(
-      (value: any): boolean =>
-        resumeInterrupt(buildToolApprovalResume(interruptId, value)),
-      [resumeInterrupt, interruptId]
-    );
 
     // TODO: can we make this part of the hook?
     const processedMessages = useMemo(() => {
@@ -2524,21 +2527,6 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
     const hasTasks = todos.length > 0;
     const hasFiles = Object.keys(files).length > 0;
 
-    const [submittedActionRequestKeys, setSubmittedActionRequestKeys] =
-      useState<Set<string>>(() => new Set());
-    useEffect(() => {
-      if (actionRequests.length === 0) {
-        setSubmittedActionRequestKeys(new Set());
-      }
-    }, [actionRequests.length]);
-    const markActionRequestSubmitted = useCallback((key: string) => {
-      setSubmittedActionRequestKeys((current) => {
-        const next = new Set(current);
-        next.add(key);
-        return next;
-      });
-    }, []);
-
     const reviewConfigsMap: Map<string, ReviewConfig> | null = useMemo(() => {
       const reviewConfigs =
         interrupt?.value && (interrupt.value as any)["review_configs"];
@@ -2705,11 +2693,10 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                         actionRequests={
                           interruptsShown ? inlineActionRequests : []
                         }
-                        submittedActionRequestKeys={submittedActionRequestKeys}
-                        onActionRequestSubmitted={markActionRequestSubmitted}
+                        approvalAnswers={approvalAnswers}
+                        onApprovalAnswer={answerApproval}
                         reviewConfigsMap={reviewConfigsMap}
                         stream={stream}
-                        onResumeInterrupt={resumeToolApproval}
                         graphId={threadGraph}
                         onEditMessage={handleEditMessage}
                         autoApprove={autoApprove}
@@ -2747,14 +2734,13 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                             ? inlineActionRequests
                             : undefined
                         }
-                        submittedActionRequestKeys={submittedActionRequestKeys}
-                        onActionRequestSubmitted={markActionRequestSubmitted}
+                        approvalAnswers={approvalAnswers}
+                        onApprovalAnswer={answerApproval}
                         reviewConfigsMap={
                           isLastMessage ? reviewConfigsMap : undefined
                         }
                         ui={messageUi}
                         stream={stream}
-                        onResumeInterrupt={resumeToolApproval}
                         graphId={threadGraph}
                         onEditMessage={handleEditMessage}
                         autoApprove={autoApprove}
@@ -2773,11 +2759,12 @@ export const ChatInterface = React.memo<ChatInterfaceProps>(
                 )}
                 {hasUnboundActionRequests && interruptsShown && (
                   <InterruptApprovalFallback
+                    key={interruptId ?? stringifyUnknown(actionRequests, 0)}
                     actionRequests={actionRequests}
+                    answers={approvalAnswers}
+                    onAnswer={answerApproval}
                     reviewConfigsMap={reviewConfigsMap ?? new Map()}
                     requestedBy={subAgentRequester}
-                    interruptKey={interruptId}
-                    onResume={resumeToolApproval}
                     isLoading={approvalsWait}
                   />
                 )}

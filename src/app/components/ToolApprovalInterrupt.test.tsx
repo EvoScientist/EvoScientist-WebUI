@@ -35,6 +35,57 @@ describe("ToolApprovalInterrupt", () => {
     expect(container.textContent).toContain("ls -la");
   });
 
+  /** What the card shows for a command, as JSON. */
+  const shown = (command: string) => {
+    const { container } = render(
+      <ToolApprovalInterrupt
+        actionRequest={executeActionRequest(command)}
+        onResume={vi.fn()}
+      />
+    );
+    return container.querySelector("pre")?.textContent ?? "";
+  };
+  const char = String.fromCodePoint;
+
+  it.each([
+    ["a right-to-left override", 0x202e],
+    ["a zero-width space", 0x200b],
+    ["a zero-width joiner", 0x200d],
+    ["a variation selector", 0xfe0f],
+    ["a tag character", 0xe0041],
+    ["a no-break space", 0xa0],
+    ["a line separator", 0x2028],
+    ["a delete character", 0x7f],
+    ["a blank braille cell", 0x2800],
+    ["an object replacement character", 0xfffc],
+  ])("shows %s as an escape", (_name, code) => {
+    const command = `rm a${char(code)}b`;
+    const text = shown(command);
+    expect(text).not.toContain(char(code));
+    expect(text).toMatch(/rm a(\\u[0-9a-f]{4})+b/);
+    expect(JSON.parse(text)).toEqual({ command });
+  });
+
+  it("shows readable text as it is", () => {
+    const warning = `${char(0x26a0, 0xfe0f)} 1${char(0xfe0f, 0x20e3)}`;
+    const scientist = char(0x1f469, 0x1f3fd, 0x200d, 0x1f52c);
+    const command = `echo "${warning} ${scientist} ${char(0x4fee, 0x590d)}"`;
+    expect(shown(command)).toBe(JSON.stringify({ command }, null, 2));
+  });
+
+  it("shows a joiner or selector that belongs to no emoji", () => {
+    const warning = char(0x26a0, 0xfe0f);
+    const woman = char(0x1f469, 0x1f3fd);
+    const text = shown(
+      `${warning}${char(0xfe0f)} ${woman}${char(0xfe0f)} ${woman}${char(
+        0x200d
+      )} 1${char(0xfe0f)}`
+    );
+    expect(text).toContain(
+      `${warning}\\ufe0f ${woman}\\ufe0f ${woman}\\u200d 1\\ufe0f`
+    );
+  });
+
   it("renders the description when one is provided", () => {
     render(
       <ToolApprovalInterrupt
@@ -71,9 +122,7 @@ describe("ToolApprovalInterrupt", () => {
     );
     clickApprove(container);
     expect(onResume).toHaveBeenCalledTimes(1);
-    expect(onResume).toHaveBeenCalledWith({
-      decisions: [{ type: "approve" }],
-    });
+    expect(onResume).toHaveBeenCalledWith({ type: "approve" });
   });
 
   it("Reject first click reveals the rejection message input, second confirms", () => {
@@ -95,7 +144,8 @@ describe("ToolApprovalInterrupt", () => {
     confirmReject(container);
 
     expect(onResume).toHaveBeenCalledWith({
-      decisions: [{ type: "reject", message: "not now" }],
+      type: "reject",
+      message: "not now",
     });
   });
 
@@ -109,9 +159,7 @@ describe("ToolApprovalInterrupt", () => {
     );
     clickReject(container);
     confirmReject(container);
-    expect(onResume).toHaveBeenCalledWith({
-      decisions: [{ type: "reject", message: "" }],
-    });
+    expect(onResume).toHaveBeenCalledWith({ type: "reject", message: "" });
   });
 
   it("Edit reveals arg textareas; Save & Approve fires an edit decision with new args", () => {
@@ -127,15 +175,8 @@ describe("ToolApprovalInterrupt", () => {
     setEditedArg(container, "command", "ls -la");
     clickSaveApprove(container);
     expect(onResume).toHaveBeenCalledWith({
-      decisions: [
-        {
-          type: "edit",
-          edited_action: {
-            name: "execute",
-            args: { command: "ls -la" },
-          },
-        },
-      ],
+      type: "edit",
+      edited_action: { name: "execute", args: { command: "ls -la" } },
     });
   });
 
@@ -165,15 +206,8 @@ describe("ToolApprovalInterrupt", () => {
     setEditedArg(second.container, "command", "echo hi");
     clickSaveApprove(second.container);
     expect(onResumeSecond).toHaveBeenCalledWith({
-      decisions: [
-        {
-          type: "edit",
-          edited_action: {
-            name: "execute",
-            args: { command: "echo hi" },
-          },
-        },
-      ],
+      type: "edit",
+      edited_action: { name: "execute", args: { command: "echo hi" } },
     });
   });
 
@@ -198,15 +232,11 @@ describe("ToolApprovalInterrupt", () => {
     setEditedArg(container, "enabled", "false");
     clickSaveApprove(container);
     expect(onResume).toHaveBeenCalledWith({
-      decisions: [
-        {
-          type: "edit",
-          edited_action: {
-            name: "custom_tool",
-            args: { count: 2, enabled: false },
-          },
-        },
-      ],
+      type: "edit",
+      edited_action: {
+        name: "custom_tool",
+        args: { count: 2, enabled: false },
+      },
     });
   });
 
@@ -233,33 +263,6 @@ describe("ToolApprovalInterrupt", () => {
     );
     expect(getRejectButton(container)).toBeDefined();
     expect(() => getApproveButton(container)).toThrow();
-  });
-
-  it("hides the entire card once a decision has been submitted (submitted latch)", () => {
-    const { container } = render(
-      <ToolApprovalInterrupt
-        actionRequest={executeActionRequest()}
-        onResume={vi.fn()}
-      />
-    );
-    clickApprove(container);
-    // The component returns null after submit; the card is gone from the DOM.
-    expect(container.querySelector("*")).toBeNull();
-  });
-
-  it("fires onSubmitted before onResume so the parent can flip UI state atomically", () => {
-    const order: string[] = [];
-    const onSubmitted = vi.fn(() => order.push("onSubmitted"));
-    const onResume = vi.fn(() => order.push("onResume"));
-    const { container } = render(
-      <ToolApprovalInterrupt
-        actionRequest={executeActionRequest()}
-        onResume={onResume}
-        onSubmitted={onSubmitted}
-      />
-    );
-    clickApprove(container);
-    expect(order).toEqual(["onSubmitted", "onResume"]);
   });
 
   it("disables all buttons and shows loading labels while isLoading is true", () => {

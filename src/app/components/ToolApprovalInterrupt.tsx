@@ -1,20 +1,19 @@
 "use client";
 
 import { useId, useMemo, useState } from "react";
-import { flushSync } from "react-dom";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import { AlertCircle, Check, X, Pencil } from "lucide-react";
 import type { ActionRequest, ReviewConfig } from "@/app/types/types";
+import type { Decision } from "@/lib/hitl";
 import { cn } from "@/lib/utils";
 import { stringifyUnknown } from "@/app/utils/utils";
 
 interface ToolApprovalInterruptProps {
   actionRequest: ActionRequest;
   reviewConfig?: ReviewConfig;
-  onResume: (value: any) => void;
+  onResume: (decision: Decision) => void;
   isLoading?: boolean;
-  onSubmitted?: () => void;
 }
 
 function argsToRecord(args: unknown): Record<string, unknown> {
@@ -35,12 +34,28 @@ function formatValue(value: unknown): string {
   return stringifyUnknown(value);
 }
 
+// Characters that draw nothing, look like a space or change the order of the
+// text, apart from the joiners and selectors inside an emoji (group 1).
+const HIDDEN =
+  /(\p{Extended_Pictographic}(?:\p{Emoji_Modifier}|\ufe0f)?(?:\u200d(?=\p{Extended_Pictographic}))?|[0-9#*]\ufe0f\u20e3)|(?![ \n])[\p{C}\p{Z}\p{Default_Ignorable_Code_Point}\u2800\ufffc]/gu;
+
+const asEscape = (unit: string) =>
+  `\\u${unit.charCodeAt(0).toString(16).padStart(4, "0")}`;
+
+/** JSON with its hidden characters as escapes: the command that is read is the
+ *  one that runs. */
+function showHidden(json: string): string {
+  return json.replace(
+    HIDDEN,
+    (char, emoji?: string) => emoji ?? char.replace(/[^]/g, asEscape)
+  );
+}
+
 export function ToolApprovalInterrupt({
   actionRequest,
   reviewConfig,
   onResume,
   isLoading,
-  onSubmitted,
 }: ToolApprovalInterruptProps) {
   const editArgIdPrefix = useId();
   const approvalRegionLabel = `Approval required for ${actionRequest.name}`;
@@ -49,7 +64,6 @@ export function ToolApprovalInterrupt({
   const [editedArgs, setEditedArgs] = useState<Record<string, unknown>>({});
   const [editErrors, setEditErrors] = useState<Record<string, string>>({});
   const [showRejectionInput, setShowRejectionInput] = useState(false);
-  const [submitted, setSubmitted] = useState(false);
 
   const actionArgs = useMemo(
     () => argsToRecord(actionRequest.args),
@@ -63,65 +77,18 @@ export function ToolApprovalInterrupt({
   const allowedDecisions = reviewConfig?.allowedDecisions ??
     reviewConfig?.allowed_decisions ?? ["approve", "reject", "edit"];
 
-  const submitDecision = (value: any) => {
-    flushSync(() => {
-      setSubmitted(true);
-      if (onSubmitted) {
-        onSubmitted();
-      }
+  const handleApprove = () => onResume({ type: "approve" });
+
+  const handleReject = () => setShowRejectionInput(true);
+
+  const handleRejectConfirm = () =>
+    onResume({ type: "reject", message: rejectionMessage.trim() });
+
+  const handleEdit = () =>
+    onResume({
+      type: "edit",
+      edited_action: { name: actionRequest.name, args: editedArgs },
     });
-    onResume(value);
-  };
-
-  const handleApprove = () => {
-    submitDecision({
-      decisions: [{ type: "approve" }],
-    });
-  };
-
-  const handleReject = () => {
-    if (showRejectionInput) {
-      submitDecision({
-        decisions: [
-          {
-            type: "reject",
-            message: rejectionMessage.trim(),
-          },
-        ],
-      });
-    } else {
-      setShowRejectionInput(true);
-    }
-  };
-
-  const handleRejectConfirm = () => {
-    submitDecision({
-      decisions: [
-        {
-          type: "reject",
-          message: rejectionMessage.trim(),
-        },
-      ],
-    });
-  };
-
-  const handleEdit = () => {
-    if (isEditing) {
-      submitDecision({
-        decisions: [
-          {
-            type: "edit",
-            edited_action: {
-              name: actionRequest.name,
-              args: editedArgs,
-            },
-          },
-        ],
-      });
-      setIsEditing(false);
-      setEditedArgs({});
-    }
-  };
 
   const startEditing = () => {
     setIsEditing(true);
@@ -162,10 +129,6 @@ export function ToolApprovalInterrupt({
       }));
     }
   };
-
-  if (submitted) {
-    return null;
-  }
 
   return (
     <section
@@ -272,7 +235,7 @@ export function ToolApprovalInterrupt({
               Arguments
             </span>
             <pre className="mt-2 overflow-x-auto whitespace-pre-wrap break-all rounded-sm border border-border bg-muted/40 p-2 font-mono text-xs text-foreground">
-              {formatValue(actionArgs)}
+              {showHidden(formatValue(actionArgs))}
             </pre>
           </div>
         )}

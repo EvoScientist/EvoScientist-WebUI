@@ -5,8 +5,14 @@
 // the latest checkpoint of any namespace, which is the goal drafter's run
 // while a goal's review waits, or the grader's while it grades.
 import { describe, expect, it, vi } from "vitest";
+import { renderHook, waitFor } from "@testing-library/react";
 import type { Client } from "@langchain/langgraph-sdk";
-import { backfillThreadLabels, exportThread, threadExport } from "./useThreads";
+import {
+  backfillThreadLabels,
+  exportThread,
+  threadExport,
+  useThreads,
+} from "./useThreads";
 
 // exportThread builds its client from the saved config; it gets this one.
 const sdk = vi.hoisted(() => ({ client: null as unknown }));
@@ -182,5 +188,49 @@ describe("exportThread", () => {
       vi.restoreAllMocks();
       localStorage.clear();
     }
+  });
+});
+
+// Such a thread is listed under "Requiring Attention" with auto-approve on too.
+describe("needsUserInput", () => {
+  const ls = { name: "execute", args: { command: "ls" } };
+  const outside = {
+    name: "execute",
+    args: { command: "ls", extra_write_paths: ["~/.gitconfig"] },
+  };
+  const task = { name: "schedule_task", args: { prompt: "report" } };
+  let port = 6300;
+
+  it.each([
+    ["a question", { type: "ask_user", questions: [] }, true],
+    ["a scheduled task", { action_requests: [ls, task] }, true],
+    ["a write outside the sandbox", { action_requests: [outside] }, true],
+    ["a command that auto-approve answers", { action_requests: [ls] }, false],
+    ["no request", { action_requests: [] }, false],
+    ["a damaged request", { action_requests: [null] }, false],
+  ])("for %s", async (_name, value, expected) => {
+    const thread = {
+      thread_id: "t",
+      status: "interrupted",
+      updated_at: "2026-12-26T00:00:00Z",
+      metadata: {},
+      interrupts: { idle: null, task: [null, { id: "i1", value }] },
+    };
+    sdk.client = {
+      threads: { search: async () => [thread] },
+      runs: { stream: () => {}, joinStream: () => {} },
+    };
+    // Its own address: the list is cached by it.
+    localStorage.setItem(
+      "evoscientist-config",
+      JSON.stringify({ deploymentUrl: `http://127.0.0.1:${port++}` })
+    );
+    const { result } = renderHook(() =>
+      useThreads({ scope: { project: "/p" }, labels: false })
+    );
+    await waitFor(() => expect(result.current.data).toBeDefined());
+    expect(result.current.data?.[0].items).toMatchObject([
+      { id: "t", needsUserInput: expected },
+    ]);
   });
 });
