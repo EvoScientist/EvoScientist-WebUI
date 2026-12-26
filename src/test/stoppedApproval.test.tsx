@@ -108,6 +108,15 @@ describe("a pending approval", () => {
     client.setThreadRecord("t-1", { status: works ? "busy" : "interrupted" });
   };
 
+  /** What a sub-agent asks for after ten answers: the run that called it, in
+   *  whose state it is, isn't listed any more. */
+  const serveEleventh = () => {
+    const run = { status: "success", updated_at: at(2), ...answer };
+    const answers = Array(10).fill({ ...run, run_id: "run-0b" });
+    const caller = { ...run, run_id: "run-0", updated_at: at(1), ...message };
+    serve(run, [approval()], [...answers, caller], "run-0");
+  };
+
   beforeEach(() => {
     sessionStorage.clear();
     stream = new MockStreamStore();
@@ -226,18 +235,20 @@ describe("a pending approval", () => {
   it.each([
     ["can't be read", () => client.threads.getState],
     ["can't name its run", () => client.runs.list],
+    ["can't look its run up", () => client.runs.get],
   ])("waits for a click while the server %s", async (_label, read) => {
     // The SDK has repeated the request for up to half a minute by then.
     vi.useFakeTimers();
-    serve({ status: "success" });
+    serveEleventh();
     stream.setInterrupt(approval());
-    read().mockRejectedValueOnce(new Error("HTTP 500"));
+    const error = new Error("HTTP 500");
+    read().mockRejectedValueOnce(error).mockRejectedValueOnce(error);
     const { result } = renderChat({ connected: true });
     await advance(0);
     expect(result.current.interrupt).toBeDefined();
     expect(result.current.pauseConfirmed).toBe(false);
 
-    await advance(1000);
+    await advance(2000);
     expect(result.current.pauseConfirmed).toBe(true);
   });
 
@@ -434,6 +445,11 @@ describe("a pending approval", () => {
     }
   );
 
+  it("is confirmed however often its sub-agent has asked before", async () => {
+    serveEleventh();
+    await expectOutcome("confirmed");
+  });
+
   describe.each([
     ["a terminal's turn", null],
     // Killed before it had saved it.
@@ -468,6 +484,13 @@ describe("a pending approval", () => {
       serve({ status, updated_at: at(3), ...sent }, [approval()], [], writer);
       await expectOutcome(outcome);
     });
+  });
+
+  // Without an id, the server would answer with the whole list.
+  it("looks for no single run when a terminal's turn raised it", async () => {
+    serve(null, [approval()], [], null);
+    await expectOutcome("left to the user");
+    expect(client.runs.get).not.toHaveBeenCalled();
   });
 
   /** Has a message replace the state after it was read, before the runs are. */
@@ -1437,10 +1460,16 @@ describe("a pending approval", () => {
   it("is not asked about when none is pending", async () => {
     vi.useFakeTimers();
     serve({ status: "success" }, []);
-    client.setThreadState("t-1", { next: [], tasks: [], values: { messages } });
+    client.setThreadState("t-1", {
+      metadata: { run_id: "run-1" },
+      next: [],
+      tasks: [],
+      values: { messages },
+    });
     renderChat({ connected: true });
     await advance(60_000);
     expect(client.threads.getState).toHaveBeenCalledTimes(1);
     expect(client.runs.list).not.toHaveBeenCalled();
+    expect(client.runs.get).not.toHaveBeenCalled();
   });
 });

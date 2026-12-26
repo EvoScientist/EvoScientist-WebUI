@@ -698,15 +698,23 @@ describe("a stopped run", () => {
       }
     );
 
+    const sendOwn = async (client: FakeClient) => {
+      const sent = slowly(client);
+      return { ...(await send(client)), ...sent };
+    };
     it.each([
+      ["its own", sendOwn],
+      ["an earlier run's", sendNext],
       [
-        "its own",
-        async (client: FakeClient) => {
-          const sent = slowly(client);
-          return { ...(await send(client)), ...sent };
+        "its own, with the browser's storage full",
+        (client: FakeClient) => {
+          const setItem = () => {
+            throw new Error("full");
+          };
+          vi.stubGlobal("localStorage", { getItem: () => null, setItem });
+          return sendOwn(client);
         },
       ],
-      ["an earlier run's", sendNext],
     ])(
       "leaves no approval behind if it is lost and the next one is refused (%s)",
       async (_whose, start) => {
@@ -792,6 +800,79 @@ describe("a stopped run", () => {
         expect(handBack).toHaveBeenCalledWith([text]);
       }
     );
+  });
+
+  describe("by Stop, on a page that is gone before it has closed the approval", () => {
+    /** Stop, and the page is closed or loaded again before it learns more. */
+    const stopAndLeave = async (
+      what: typeof sayHi,
+      isNamed: boolean,
+      client = endless()
+    ) => {
+      const { answer } = slowly(client);
+      const { result, unmount } = await send(client, what);
+      if (isNamed) await answer();
+      client.threads.getState.mockReturnValue(new Promise(() => {}));
+      act(() => result.current.abortRun());
+      unmount();
+      return client;
+    };
+    const expectClosed = async (client: FakeClient) => {
+      const { result } = open(client);
+      await waitFor(() =>
+        expect(client.threads.updateState).toHaveBeenCalledWith(THREAD, CLOSE)
+      );
+      expect(result.current.interrupt).toBeUndefined();
+    };
+
+    describe.each([
+      ["a message", sayHi],
+      ["a goal", setGoal],
+      ["an answer", approve],
+    ])("%s", (_what, what) => {
+      it.each([
+        ["after it had a name", true, RUN],
+        ["after it had a name, and it was sent twice", true, TWIN],
+        ["before it had a name", false, TWIN],
+      ])(
+        "leaves no approval behind if Stop came %s",
+        async (_when, isNamed, run_id) => {
+          const gone = await stopAndLeave(what, isNamed);
+          // The run itself is known by its id alone.
+          const sent = run_id === TWIN && sentIn(gone);
+          const run = { run_id, status: "success", ...sent };
+          await expectClosed(endless({ approval: approvalOf("int-2"), run }));
+        }
+      );
+    });
+
+    it("leaves no approval of a sub-agent behind", async () => {
+      await stopAndLeave(approve, true);
+      // It is still in the state of the run that called the sub-agent.
+      const run = { run_id: "of another client", status: "success" };
+      const answer = { run_id: RUN, status: "success", updated_at: "2" };
+      const client = endless({ approval: approvalOf("int-2"), run });
+      client.runs.list.mockImplementation(
+        listing([answer, { ...run, updated_at: "1" }])
+      );
+      await expectClosed(client);
+    });
+
+    it("leaves no approval behind whose answer is lost", async () => {
+      const run = { run_id: "of another client", status: "success" };
+      await stopAndLeave(approve, false, endless({ approval, run }));
+      await expectClosed(endless({ approval, run }));
+    });
+
+    it("leaves a newer run's approval alone", async () => {
+      await stopAndLeave(sayHi, true);
+      const run = { run_id: LATER_RUN, status: "success" };
+      const client = endless({ approval, run });
+      const { result } = open(client);
+      await waitFor(() => expect(result.current.pauseConfirmed).toBe(true));
+      expect(result.current.interrupt).toEqual(approval);
+      expect(client.threads.updateState).not.toHaveBeenCalled();
+    });
   });
 
   describe.each([
