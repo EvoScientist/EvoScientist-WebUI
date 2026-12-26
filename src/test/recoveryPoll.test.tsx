@@ -484,3 +484,50 @@ describe("runSettled", () => {
     expect(result.current.runSettled).toBe(false);
   });
 });
+
+// Its event is private to the thread's state: the stream's values lose it.
+describe("the summary that a compaction leaves", () => {
+  let stream: MockStreamStore;
+  const compacted = (cutoff_index: number) => ({
+    messages: serverMessages,
+    _summarization_event: {
+      cutoff_index,
+      summary_message: { content: "The user greeted the agent." },
+    },
+  });
+
+  beforeEach(() => {
+    stream = new MockStreamStore();
+    stream.setHistory([{ values: compacted(3) }]);
+    installMockStreamStore(stream);
+    installMockClient(new MockClient());
+  });
+
+  afterEach(() => {
+    clearMockStreamStore();
+    clearMockClient();
+  });
+
+  it("shows while a run streams, also one joined on load", () => {
+    stream.setLoading(true);
+    const { result } = renderChat({ connected: true });
+    expect(result.current.summarizationEvent?.cutoffIndex).toBe(3);
+  });
+
+  it("is up to date once a run ends, also one that was stopped", async () => {
+    const { result } = renderChat({ connected: true });
+    act(() => stream.setLoading(true));
+    getActiveMockClient().setThreadState("t-1", { values: compacted(5) });
+    act(() => result.current.abortRun());
+    act(() => stream.setLoading(false));
+    await waitFor(() =>
+      expect(result.current.summarizationEvent?.cutoffIndex).toBe(5)
+    );
+
+    // The next run compacts again, and the one after it starts at once.
+    act(() => stream.setLoading(true));
+    expect(result.current.summarizationEvent?.cutoffIndex).toBe(5);
+    act(() => stream.setHistory([{ values: compacted(9) }]));
+    expect(result.current.summarizationEvent?.cutoffIndex).toBe(9);
+  });
+});

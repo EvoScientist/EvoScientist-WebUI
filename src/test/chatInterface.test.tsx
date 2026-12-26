@@ -254,17 +254,17 @@ describe("ChatInterface composition", () => {
     );
   });
 
-  it("hides a compaction summary streamed as a message, but not the reply", () => {
+  it("hides a message that a sub-agent streamed, but not the reply", () => {
     renderChatInterface();
     act(() => {
       stream.setMessagesMetadata({
-        s1: { langgraph_node: "model", lc_source: "summarization" },
-        a1: { langgraph_node: "model" },
+        s1: { langgraph_checkpoint_ns: "tools:1|model:2" },
+        a1: { langgraph_checkpoint_ns: "model:3" },
       });
       stream.setMessages([
         humanTurn("hi", "h1"),
         aiTurn("The user wants a haiku.", "s1"),
-        aiTurn("<summary>Snow falls.</summary>", "a1"),
+        aiTurn("Snow falls.", "a1"),
       ]);
       stream.setLoading(true);
     });

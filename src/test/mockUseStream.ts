@@ -18,6 +18,11 @@
 import { useSyncExternalStore } from "react";
 import type { Message } from "@langchain/langgraph-sdk";
 
+interface Checkpoint {
+  metadata?: Record<string, unknown>;
+  values?: Record<string, unknown>;
+}
+
 interface MockStreamSnapshot<S> {
   values: S;
   messages: Message[];
@@ -27,7 +32,7 @@ interface MockStreamSnapshot<S> {
   error: unknown;
   subagents: ReadonlyMap<string, { messages: unknown[] }>;
   /** Checkpoints, oldest first, as the SDK orders them. */
-  history: Array<{ metadata?: Record<string, unknown> }>;
+  history: Checkpoint[];
   /** Stream metadata by message id, as the SDK keeps it for streamed chunks. */
   messagesMetadata: Record<string, Record<string, unknown>>;
 }
@@ -100,7 +105,7 @@ export class MockStreamStore<
     this.update({ isLoading });
   }
 
-  setHistory(history: Array<{ metadata?: Record<string, unknown> }>): void {
+  setHistory(history: Checkpoint[]): void {
     this.update({ history });
   }
 

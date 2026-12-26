@@ -16,6 +16,19 @@ describe("extractSummaryBody", () => {
     ).toBe("## SESSION INTENT\nfoo");
   });
 
+  // Both wrappers as the backend writes them, around a summary that quotes the
+  // words of each.
+  it.each([
+    (body: string) =>
+      `You are in the middle of a conversation that has been summarized.\n\nA condensed summary follows:\n\n<summary>\n${body}\n</summary>`,
+    (body: string) =>
+      `Here is a summary of the conversation to date:\n\n${body}`,
+  ])("keeps a summary whole that quotes the wrappers (%#)", (wrap) => {
+    const body =
+      "`<summary>Title</summary>` comes first.\nHere is a summary of the conversation to date: none.\nThen `</summary>`.";
+    expect(extractSummaryBody(wrap(body))).toBe(body);
+  });
+
   it("falls back to trimmed input when no wrapper is present", () => {
     expect(extractSummaryBody("  hello  ")).toBe("hello");
   });

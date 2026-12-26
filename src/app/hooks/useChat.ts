@@ -35,7 +35,10 @@ import {
   type ThreadGoal,
 } from "@/lib/goalState";
 import { useGoalSupport } from "@/app/hooks/useGoalSupport";
-import { parseSummarizationEvent } from "@/lib/summarization";
+import {
+  parseSummarizationEvent,
+  type SummarizationEvent,
+} from "@/lib/summarization";
 import {
   applySubagentEvent,
   finalizeRunning,
@@ -926,14 +929,15 @@ export function useChat({
 
   // Whether the open thread may run here, and on which assistant.
   // The SDK's history runs from the oldest checkpoint to the newest.
-  const latestCheckpointMetadata = stream.history?.at(-1)?.metadata as
-    | Record<string, unknown>
-    | undefined;
+  const latestCheckpoint = stream.history?.at(-1);
   const folders: ThreadFolders | null | undefined = !threadId
     ? null
     : !openMeta || stream.isThreadLoading
     ? undefined
-    : threadFolders(openMeta.metadata, latestCheckpointMetadata);
+    : threadFolders(
+        openMeta.metadata,
+        latestCheckpoint?.metadata as Record<string, unknown> | undefined
+      );
   const binding = threadBinding(
     projects,
     folders,
@@ -1156,6 +1160,9 @@ export function useChat({
     null
   );
   const [fetchedThreadId, setFetchedThreadId] = useState<string | null>(null);
+  // The compaction that the poll last found in the thread's state, if any.
+  const [fetchedCompaction, setFetchedCompaction] =
+    useState<SummarizationEvent | null>(null);
   // The poll under way, given up when the next one starts or a turn is sent.
   const pollRef = useRef<AbortController>(undefined);
   // Set when the user explicitly abandons the current run via the Stop button.
@@ -1399,6 +1406,9 @@ export function useChat({
         const writerId = state.metadata?.run_id ?? state.created_at ?? "";
         writerRef.current = writerId;
         applyGoalRead(goalRead, threadId, state.values);
+        setFetchedCompaction(
+          parseSummarizationEvent(state.values?._summarization_event)
+        );
         const saved = state.values?.messages ?? [];
         if (over) {
           flushSync(() => returnUnsaved(streamedRunsRef.current, saved));
@@ -1931,15 +1941,23 @@ export function useChat({
       });
   }, [stream.isLoading, threadId, messages, onHistoryRevalidate]);
 
+  // The values that a run streams have no compaction. The history is read again
+  // only after a run that ended well, the state after any, unless the next run
+  // starts at once. The later compaction covers more messages.
+  const loadedCompaction = parseSummarizationEvent(
+    latestCheckpoint?.values?._summarization_event
+  );
   return {
     stream,
     todos: stream.values.todos ?? [],
     files: stream.values.files ?? {},
     email: stream.values.email,
     asyncTasks: stream.values.async_tasks ?? {},
-    summarizationEvent: parseSummarizationEvent(
-      stream.values._summarization_event
-    ),
+    summarizationEvent:
+      (loadedCompaction?.cutoffIndex ?? 0) >
+      (fetchedCompaction?.cutoffIndex ?? 0)
+        ? loadedCompaction
+        : fetchedCompaction,
     ui: stream.values.ui,
     setFiles,
     messages,
