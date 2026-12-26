@@ -10,6 +10,7 @@ import { ChatMessage } from "./ChatMessage";
 import { CompactionSummary } from "./CompactionSummary";
 import { autoApproveDecisions } from "@/lib/hitlPolicy";
 import { bindActionRequestsToToolCalls } from "@/lib/hitl";
+import { calledToolName } from "@/lib/toolLabel";
 import { cn } from "@/lib/utils";
 
 export interface GroupedActionItem {
@@ -54,8 +55,8 @@ interface ActionGroupProps {
 // Last tool call name — what we surface in the header summary line.
 function lastToolName(items: GroupedActionItem[]): string {
   for (let i = items.length - 1; i >= 0; i--) {
-    const tcs = items[i].toolCalls;
-    if (tcs.length > 0) return tcs[tcs.length - 1].name || "tool";
+    const last = items[i].toolCalls.at(-1);
+    if (last) return calledToolName(last.name, last.args) || "tool";
   }
   return "action";
 }
