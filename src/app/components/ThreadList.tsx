@@ -238,8 +238,9 @@ export function ThreadList({
 
   // A thread belongs in "Requiring Attention" when its interrupt actually needs
   // the user. Single source of truth for both the section and the count badge.
-  //   - `needsUserInput` (an `ask_user` interrupt is active) - auto-approve can
-  //     NOT answer these, so the row must surface no matter what.
+  //   - `needsUserInput` (a question, or an approval that auto-approve leaves to
+  //     the user) - auto-approve can NOT answer these, so the row must surface no
+  //     matter what.
   //   - A plain tool-approval interrupt that will NOT be auto-resolved: either
   //     auto-approve is off (the user has to approve it), OR this is not the
   //     currently-open thread. The auto-resume effect lives only in the mounted

@@ -2,6 +2,7 @@ import useSWRInfinite from "swr/infinite";
 import type { Thread } from "@langchain/langgraph-sdk";
 import { Client } from "@langchain/langgraph-sdk";
 import { getConfig } from "@/lib/config";
+import { autoApproveDecisions } from "@/lib/hitlPolicy";
 import { patchClientStreamModes } from "@/lib/streamMode";
 import {
   buildThreadLabelPatch,
@@ -18,9 +19,9 @@ export interface ThreadItem {
   title: string;
   description: string;
   pinned: boolean;
-  /** True when any of the thread's pending interrupts is an `ask_user` —
-   *  i.e. the agent is asking the user a question that auto-approve can't
-   *  resolve. Used by the sidebar to keep these threads in "Requiring
+  /** True when any of the thread's pending interrupts is one that auto-approve
+   *  can't resolve: a question of the agent's, or an approval that it leaves to
+   *  the user. Used by the sidebar to keep these threads in "Requiring
    *  Attention" even when auto-approve is on. */
   needsUserInput: boolean;
   /** The project root the thread records; null for a thread with none. */
@@ -45,6 +46,19 @@ export type ThreadScope =
   | "noProject";
 
 const DEFAULT_PAGE_SIZE = 20;
+
+/** Whether auto-approve can't resolve an interrupt with this value. */
+function leftToUser(value: unknown): boolean {
+  const { type, action_requests: requests } = (value ?? {}) as {
+    type?: unknown;
+    action_requests?: unknown;
+  };
+  return (
+    type === "ask_user" ||
+    (Array.isArray(requests) &&
+      requests.some((r) => r && autoApproveDecisions([r]) === null))
+  );
+}
 
 const labelBackfillAttempted = new Map<string, string>();
 
@@ -295,27 +309,11 @@ export function useThreads(props: {
           // so it persists across reloads/devices via the backend store.
           const pinned = md.pinned === true;
 
-          // Walk `thread.interrupts` (Record<task_id, Interrupt[]>) and flag
-          // any value with `type: "ask_user"`. The auto-approver can't resolve
-          // those, so the sidebar should keep the row in "Requiring Attention"
-          // even when auto-approve is on for the thread.
-          let needsUserInput = false;
-          const interrupts = thread.interrupts as
-            | Record<string, Array<{ value?: unknown }>>
-            | undefined;
-          if (interrupts && typeof interrupts === "object") {
-            for (const list of Object.values(interrupts)) {
-              if (!Array.isArray(list)) continue;
-              for (const ir of list) {
-                const value = ir?.value as { type?: unknown } | undefined;
-                if (value && value.type === "ask_user") {
-                  needsUserInput = true;
-                  break;
-                }
-              }
-              if (needsUserInput) break;
-            }
-          }
+          // `thread.interrupts` is a Record<task_id, Interrupt[]>.
+          const needsUserInput = Object.values(thread.interrupts ?? {}).some(
+            (list) =>
+              Array.isArray(list) && list.some((ir) => leftToUser(ir?.value))
+          );
 
           return {
             id: thread.thread_id,

@@ -172,9 +172,8 @@ describe("spawn-subagent scenario", () => {
       stream.setLoading(false);
     });
 
-    // User clicks Approve on the ToolApprovalInterrupt card. That handler
-    // calls `onResume({decisions: [{type: "approve"}]})`, which is the
-    // useChatContext.resumeInterrupt path.
+    // User clicks Approve on the ToolApprovalInterrupt card, which ends in
+    // useChatContext.resumeInterrupt.
     act(() => {
       result.current.resumeInterrupt({ decisions: [{ type: "approve" }] });
     });

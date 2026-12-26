@@ -23,7 +23,8 @@ import type {
 import { Message } from "@langchain/langgraph-sdk";
 import { taskSubAgentName, type SubAgentStep } from "@/lib/subAgentActivity";
 import { isAsyncUpdateMessage } from "@/lib/asyncAgents";
-import { bindActionRequestsToToolCalls } from "@/lib/hitl";
+import type { ApprovalAnswers } from "@/app/hooks/useApprovalAnswers";
+import { bindActionRequestsToToolCalls, type Decision } from "@/lib/hitl";
 import { pinnedSkillDescription, pinnedSkillName } from "@/lib/pinnedSkill";
 import { pinnedLead } from "@/lib/composerChip";
 import { ComposerChip } from "@/app/components/ComposerChip";
@@ -35,7 +36,6 @@ import { AlertTriangle, Bell, Check, Copy, Pencil } from "lucide-react";
 import {
   extractStringFromMessageContent,
   extractSubAgentContent,
-  stringifyUnknown,
 } from "@/app/utils/utils";
 import { cn } from "@/lib/utils";
 import { copyText } from "@/lib/clipboard";
@@ -50,12 +50,12 @@ interface ChatMessageProps {
   isStreaming?: boolean;
   /** Pending tool-approval requests for this turn, in interrupt order. */
   actionRequests?: ActionRequest[];
-  submittedActionRequestKeys?: Set<string>;
-  onActionRequestSubmitted?: (key: string) => void;
+  /** The answers they have so far: an answered request gets no card. */
+  approvalAnswers?: ApprovalAnswers;
+  onApprovalAnswer?: (index: number, decision: Decision) => void;
   reviewConfigsMap?: Map<string, ReviewConfig>;
   ui?: any[];
   stream?: any;
-  onResumeInterrupt?: (value: any) => void;
   graphId?: string;
   onEditMessage?: (content: string) => void;
   autoApprove?: boolean;
@@ -166,12 +166,11 @@ export const ChatMessage = React.memo<ChatMessageProps>(
     isLoading,
     isStreaming,
     actionRequests,
-    submittedActionRequestKeys,
-    onActionRequestSubmitted,
+    approvalAnswers,
+    onApprovalAnswer,
     reviewConfigsMap,
     ui,
     stream,
-    onResumeInterrupt,
     graphId,
     onEditMessage,
     autoApprove,
@@ -262,53 +261,6 @@ export const ChatMessage = React.memo<ChatMessageProps>(
     const actionRequestByToolCallId = useMemo(
       () => bindActionRequestsToToolCalls(toolCalls, actionRequests ?? []),
       [actionRequests, toolCalls]
-    );
-
-    const actionRequestsKey = useMemo(() => {
-      return stringifyUnknown(
-        (actionRequests ?? []).map((ar) => ({
-          name: ar.name,
-          args: ar.args,
-        })),
-        0
-      );
-    }, [actionRequests]);
-    const pendingReviewDecisionsRef = useRef<Record<number, unknown>>({});
-    useEffect(() => {
-      pendingReviewDecisionsRef.current = {};
-    }, [actionRequestsKey]);
-
-    const handleResumeActionRequest = useCallback(
-      (actionIndex: number, value: any) => {
-        const decisions = value?.decisions;
-        if (!Array.isArray(decisions) || !actionRequests?.length) {
-          onResumeInterrupt?.(value);
-          return;
-        }
-        if (
-          actionRequests.length === 1 ||
-          decisions.length === actionRequests.length
-        ) {
-          onResumeInterrupt?.(value);
-          return;
-        }
-
-        const decision = decisions[0];
-        const next = {
-          ...pendingReviewDecisionsRef.current,
-          [actionIndex]: decision,
-        };
-        pendingReviewDecisionsRef.current = next;
-
-        const allDecided = actionRequests.every((_, index) => next[index]);
-        if (!allDecided) return;
-
-        pendingReviewDecisionsRef.current = {};
-        onResumeInterrupt?.({
-          decisions: actionRequests.map((_, index) => next[index]),
-        });
-      },
-      [actionRequests, onResumeInterrupt]
     );
 
     // Still thinking: the answer and the tool calls haven't started.
@@ -572,17 +524,11 @@ export const ChatMessage = React.memo<ChatMessageProps>(
                 const toolCallGenUiComponent = ui?.find(
                   (u) => u.metadata?.tool_call_id === toolCall.id
                 );
-                const actionRequestEntry = actionRequestByToolCallId.get(
-                  toolCall.id
-                );
-                const actionRequest = actionRequestEntry?.actionRequest;
-                // Key the "already submitted" dedup by the tool-call id, which is
-                // unique per occurrence. Keying by name+args (as before) made two
-                // identical interrupts (e.g. two `execute pwd` in a row) collide,
-                // permanently hiding the second approval card.
-                const actionRequestKey = actionRequestEntry
-                  ? toolCall.id
-                  : undefined;
+                const bound = actionRequestByToolCallId.get(toolCall.id);
+                const unanswered =
+                  bound && !approvalAnswers?.[bound.actionIndex]
+                    ? bound
+                    : undefined;
                 const reviewConfig = reviewConfigsMap?.get(toolCall.name);
                 return (
                   <ToolCallBox
@@ -591,23 +537,12 @@ export const ChatMessage = React.memo<ChatMessageProps>(
                     uiComponent={toolCallGenUiComponent}
                     stream={stream}
                     graphId={graphId}
-                    actionRequest={actionRequest}
-                    actionRequestKey={actionRequestKey}
-                    actionRequestSubmitted={
-                      actionRequestKey
-                        ? submittedActionRequestKeys?.has(actionRequestKey)
-                        : undefined
-                    }
-                    onActionRequestSubmitted={onActionRequestSubmitted}
+                    actionRequest={unanswered?.actionRequest}
                     reviewConfig={reviewConfig}
                     onResume={
-                      actionRequestEntry
-                        ? (value) =>
-                            handleResumeActionRequest(
-                              actionRequestEntry.actionIndex,
-                              value
-                            )
-                        : onResumeInterrupt
+                      unanswered &&
+                      ((decision) =>
+                        onApprovalAnswer?.(unanswered.actionIndex, decision))
                     }
                     isLoading={isLoading}
                     autoApprove={autoApprove}

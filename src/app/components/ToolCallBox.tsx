@@ -25,7 +25,7 @@ import { ToolApprovalInterrupt } from "@/app/components/ToolApprovalInterrupt";
 import { formatToolLabel } from "@/lib/toolLabel";
 import { stringifyUnknown } from "@/app/utils/utils";
 import { autoApproveDecisions } from "@/lib/hitlPolicy";
-import type { ActionRequest as HitlActionRequest } from "@/lib/hitl";
+import type { ActionRequest as HitlActionRequest, Decision } from "@/lib/hitl";
 import { fileEditDiff } from "@/lib/fileEditDiff";
 import {
   DiffCounts,
@@ -51,12 +51,10 @@ interface ToolCallBoxProps {
   uiComponent?: any;
   stream?: any;
   graphId?: string;
+  /** The approval this call waits for, until the user has answered it. */
   actionRequest?: ActionRequest;
-  actionRequestKey?: string;
-  actionRequestSubmitted?: boolean;
-  onActionRequestSubmitted?: (key: string) => void;
   reviewConfig?: ReviewConfig;
-  onResume?: (value: any) => void;
+  onResume?: (decision: Decision) => void;
   isLoading?: boolean;
   autoApprove?: boolean;
   /** Verdict for the whole pending interrupt, resolved by ChatInterface from
@@ -74,9 +72,6 @@ export const ToolCallBox = React.memo<ToolCallBoxProps>(
     stream,
     graphId,
     actionRequest,
-    actionRequestKey: externalActionRequestKey,
-    actionRequestSubmitted,
-    onActionRequestSubmitted,
     reviewConfig,
     onResume,
     isLoading,
@@ -96,28 +91,6 @@ export const ToolCallBox = React.memo<ToolCallBoxProps>(
     const [expandedArgs, setExpandedArgs] = useState<Record<string, boolean>>(
       {}
     );
-    const fallbackActionRequestKey = useMemo(() => {
-      if (!actionRequest) return null;
-      return `${toolCall.id}:${actionRequest.name}:${formatValue(
-        actionRequest.args,
-        { pretty: false }
-      )}`;
-    }, [actionRequest, toolCall.id]);
-    const actionRequestKey =
-      externalActionRequestKey ?? fallbackActionRequestKey;
-    const [submittedActionRequestKey, setSubmittedActionRequestKey] = useState<
-      string | null
-    >(null);
-
-    useEffect(() => {
-      if (!actionRequestKey) {
-        setSubmittedActionRequestKey(null);
-        return;
-      }
-      setSubmittedActionRequestKey((current) =>
-        current && current !== actionRequestKey ? null : current
-      );
-    }, [actionRequestKey]);
 
     // Generative UI: expand to show it.
     useEffect(() => {
@@ -239,13 +212,9 @@ export const ToolCallBox = React.memo<ToolCallBoxProps>(
     }, []);
 
     const hasResult = result !== undefined && result !== null;
-    const hasContent = hasResult || Object.keys(args).length > 0;
-    const isActionRequestSubmitted =
-      actionRequestSubmitted ?? submittedActionRequestKey === actionRequestKey;
-    const showApproval =
-      actionRequest &&
-      onResume &&
-      (!actionRequestKey || !isActionRequestSubmitted);
+    const showApproval = actionRequest && onResume;
+    const hasContent =
+      hasResult || Object.keys(args).length > 0 || !!showApproval;
 
     return (
       <div
@@ -314,18 +283,14 @@ export const ToolCallBox = React.memo<ToolCallBoxProps>(
             ) : showApproval ? (
               // Show tool approval UI when there's an action request but no GenUI
               <div className="mt-4">
+                {/* Another request on this row starts without what was typed
+                    for the one before. */}
                 <ToolApprovalInterrupt
+                  key={stringifyUnknown(actionRequest.args, 0)}
                   actionRequest={actionRequest}
                   reviewConfig={reviewConfig}
                   onResume={onResume}
                   isLoading={isLoading}
-                  onSubmitted={() => {
-                    setSubmittedActionRequestKey(actionRequestKey);
-                    if (actionRequestKey) {
-                      onActionRequestSubmitted?.(actionRequestKey);
-                    }
-                    setIsExpanded(false);
-                  }}
                 />
               </div>
             ) : (

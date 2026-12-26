@@ -7,6 +7,7 @@ import {
   interruptIdOf,
   type ActionRequest,
 } from "@/lib/hitl";
+import type { ApprovalAnswers } from "@/app/hooks/useApprovalAnswers";
 import type { ApprovalPolicy } from "@/app/hooks/useApprovalPolicy";
 import { resolveApprovalDecisions } from "@/lib/hitlPolicy";
 
@@ -21,6 +22,8 @@ interface UseAutoApproveInterruptArgs {
    *  command never prompts in the TUI either); without it only the local
    *  auto-approve policy applies. */
   policy?: ApprovalPolicy;
+  /** What the user has answered by hand; those answers stand. */
+  answers?: ApprovalAnswers;
   /** Whether a resume may start now; checked before the interrupt is marked
    *  handled, so a refused resume is tried again. */
   canResumeNow?: () => boolean;
@@ -33,6 +36,7 @@ export function useAutoApproveInterrupt({
   isLoading,
   resetKey,
   policy,
+  answers,
   canResumeNow = alwaysReady,
 }: UseAutoApproveInterruptArgs): void {
   const approvedIdsRef = useRef<Set<string>>(new Set());
@@ -87,7 +91,11 @@ export function useAutoApproveInterrupt({
     if (!canResumeNow()) return;
     if (serverDecisions !== null) serverResolvedRef.current.add(key);
     approvedIdsRef.current.add(key);
-    resumeInterrupt(buildToolApprovalResume(interruptIdOf(ir), { decisions }));
+    resumeInterrupt(
+      buildToolApprovalResume(interruptIdOf(ir), {
+        decisions: decisions.map((decision, i) => answers?.[i] ?? decision),
+      })
+    );
   }, [
     autoApprove,
     interrupt,
@@ -97,6 +105,7 @@ export function useAutoApproveInterrupt({
     policyKey,
     policyChecking,
     policyDecisions,
+    answers,
     canResumeNow,
   ]);
 }

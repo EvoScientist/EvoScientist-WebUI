@@ -13,9 +13,10 @@ describe("InterruptApprovalFallback", () => {
     render(
       <InterruptApprovalFallback
         actionRequests={requests}
+        answers={{}}
+        onAnswer={vi.fn()}
         reviewConfigsMap={new Map()}
         requestedBy="research-agent"
-        onResume={vi.fn()}
       />
     );
     expect(
@@ -24,88 +25,17 @@ describe("InterruptApprovalFallback", () => {
     expect(screen.getAllByText("Approval Required")).toHaveLength(2);
   });
 
-  it("aggregates one decision per request before resuming once", () => {
-    const onResume = vi.fn();
+  it("leaves out an answered request and hands on the next one's place", () => {
+    const onAnswer = vi.fn();
     render(
       <InterruptApprovalFallback
         actionRequests={requests}
+        answers={{ 0: { type: "approve" } }}
+        onAnswer={onAnswer}
         reviewConfigsMap={new Map()}
-        onResume={onResume}
-      />
-    );
-    const approveButtons = screen.getAllByRole("button", { name: /Approve/ });
-    fireEvent.click(approveButtons[0]);
-    expect(onResume).not.toHaveBeenCalled();
-    const remaining = screen.getAllByRole("button", { name: /Approve/ });
-    fireEvent.click(remaining[0]);
-    expect(onResume).toHaveBeenCalledTimes(1);
-    expect(onResume).toHaveBeenCalledWith({
-      decisions: [{ type: "approve" }, { type: "approve" }],
-    });
-  });
-
-  it("keeps collected decisions across rerenders with a content-equal fresh array", () => {
-    const onResume = vi.fn();
-    const { rerender } = render(
-      <InterruptApprovalFallback
-        actionRequests={requests.map((r) => ({ ...r, args: { ...r.args } }))}
-        reviewConfigsMap={new Map()}
-        onResume={onResume}
-      />
-    );
-    fireEvent.click(screen.getAllByRole("button", { name: /Approve/ })[0]);
-    expect(onResume).not.toHaveBeenCalled();
-    rerender(
-      <InterruptApprovalFallback
-        actionRequests={requests.map((r) => ({ ...r, args: { ...r.args } }))}
-        reviewConfigsMap={new Map()}
-        onResume={onResume}
-      />
-    );
-    fireEvent.click(screen.getAllByRole("button", { name: /Approve/ })[0]);
-    expect(onResume).toHaveBeenCalledTimes(1);
-    expect(onResume).toHaveBeenCalledWith({
-      decisions: [{ type: "approve" }, { type: "approve" }],
-    });
-  });
-
-  it("resumes immediately for a single request", () => {
-    const onResume = vi.fn();
-    render(
-      <InterruptApprovalFallback
-        actionRequests={[requests[0]]}
-        reviewConfigsMap={new Map()}
-        onResume={onResume}
       />
     );
     fireEvent.click(screen.getByRole("button", { name: /Approve/ }));
-    expect(onResume).toHaveBeenCalledWith({
-      decisions: [{ type: "approve" }],
-    });
-  });
-
-  it("shows a fresh approval for identical requests with a new interrupt id", () => {
-    const onResume = vi.fn();
-    const props = {
-      actionRequests: [requests[0]],
-      reviewConfigsMap: new Map(),
-      onResume,
-    };
-    const { rerender } = render(
-      <InterruptApprovalFallback
-        {...props}
-        interruptKey="interrupt-a"
-      />
-    );
-    fireEvent.click(screen.getByRole("button", { name: /Approve/ }));
-    expect(screen.queryByRole("button", { name: /Approve/ })).toBeNull();
-
-    rerender(
-      <InterruptApprovalFallback
-        {...props}
-        interruptKey="interrupt-b"
-      />
-    );
-    expect(screen.getByRole("button", { name: /Approve/ })).toBeDefined();
+    expect(onAnswer).toHaveBeenCalledWith(1, { type: "approve" });
   });
 });

@@ -5,11 +5,12 @@ import { AlertCircle, ChevronRight, ChevronUp, Loader2 } from "lucide-react";
 import type { Message } from "@langchain/langgraph-sdk";
 import type { SubAgentStep } from "@/lib/subAgentActivity";
 import type { ActionRequest, ReviewConfig, ToolCall } from "@/app/types/types";
+import type { ApprovalAnswers } from "@/app/hooks/useApprovalAnswers";
 import { getMessageTimestamp, formatTimestamp } from "@/lib/messageTimestamp";
 import { ChatMessage } from "./ChatMessage";
 import { CompactionSummary } from "./CompactionSummary";
 import { autoApproveDecisions } from "@/lib/hitlPolicy";
-import { bindActionRequestsToToolCalls } from "@/lib/hitl";
+import { bindActionRequestsToToolCalls, type Decision } from "@/lib/hitl";
 import { calledToolName } from "@/lib/toolLabel";
 import { cn } from "@/lib/utils";
 
@@ -35,11 +36,10 @@ interface ActionGroupProps {
   // Pass-through ChatMessage props
   isLoading: boolean;
   actionRequests: ActionRequest[];
-  submittedActionRequestKeys: Set<string>;
-  onActionRequestSubmitted: (key: string) => void;
+  approvalAnswers: ApprovalAnswers;
+  onApprovalAnswer: (index: number, decision: Decision) => void;
   reviewConfigsMap: Map<string, ReviewConfig> | null;
   stream: unknown;
-  onResumeInterrupt: (value: unknown) => void;
   graphId?: string;
   onEditMessage: (content: string) => void;
   autoApprove: boolean;
@@ -69,11 +69,10 @@ export const ActionGroup = React.memo<ActionGroupProps>(function ActionGroup({
   lastMessageId,
   isLoading,
   actionRequests,
-  submittedActionRequestKeys,
-  onActionRequestSubmitted,
+  approvalAnswers,
+  onApprovalAnswer,
   reviewConfigsMap,
   stream,
-  onResumeInterrupt,
   graphId,
   onEditMessage,
   autoApprove,
@@ -239,12 +238,11 @@ export const ActionGroup = React.memo<ActionGroupProps>(function ActionGroup({
               isLoading={isLoading}
               isStreaming={isStreaming}
               actionRequests={actionRequests}
-              submittedActionRequestKeys={submittedActionRequestKeys}
-              onActionRequestSubmitted={onActionRequestSubmitted}
+              approvalAnswers={approvalAnswers}
+              onApprovalAnswer={onApprovalAnswer}
               reviewConfigsMap={reviewConfigsMap ?? undefined}
               ui={messageUi}
               stream={stream}
-              onResumeInterrupt={onResumeInterrupt}
               graphId={graphId}
               onEditMessage={onEditMessage}
               autoApprove={autoApprove}
@@ -276,14 +274,13 @@ export const ActionGroup = React.memo<ActionGroupProps>(function ActionGroup({
                   isLoading={isLoading}
                   isStreaming={isStreaming && isLastOverall}
                   actionRequests={isLastOverall ? actionRequests : undefined}
-                  submittedActionRequestKeys={submittedActionRequestKeys}
-                  onActionRequestSubmitted={onActionRequestSubmitted}
+                  approvalAnswers={approvalAnswers}
+                  onApprovalAnswer={onApprovalAnswer}
                   reviewConfigsMap={
                     isLastOverall ? reviewConfigsMap ?? undefined : undefined
                   }
                   ui={messageUi}
                   stream={stream}
-                  onResumeInterrupt={onResumeInterrupt}
                   graphId={graphId}
                   onEditMessage={onEditMessage}
                   autoApprove={autoApprove}
