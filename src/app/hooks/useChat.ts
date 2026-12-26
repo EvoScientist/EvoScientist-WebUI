@@ -452,8 +452,8 @@ export function useChat({
   // The runs this page streamed, the latest first, and those whose pause it
   // answered.
   const streamedRunsRef = useRef<StreamedRun[]>([]);
-  // The run that wrote the state which the follow-up poll read last: a pause
-  // in it is this run's.
+  // What wrote the state that the follow-up poll read last: a run's id, or the
+  // time of a terminal's turn. A pause in that state is the writer's.
   const writerRef = useRef<string>(undefined);
   // Settles when the stream of the latest run sent here has ended.
   const submissionRef = useRef(Promise.resolve());
@@ -678,7 +678,8 @@ export function useChat({
         sentInRef.current = pinned;
         setSentIn(pinned);
       }
-      void setThreadId(id);
+      // The chat may have been left meanwhile; its message still runs.
+      if (mountedRef.current) void setThreadId(id);
     },
     defaultHeaders: { "x-auth-scheme": "langsmith" },
     // NOTE: do NOT set `throttle: <ms>` here. The SDK's `throttle` option
@@ -1393,7 +1394,9 @@ export function useChat({
           }>,
         ]);
         if (poll.signal.aborted) return;
-        writerRef.current = state.metadata?.run_id;
+        // A terminal's turn has no run id: it goes by when it wrote the state.
+        const writerId = state.metadata?.run_id ?? state.created_at ?? "";
+        writerRef.current = writerId;
         applyGoalRead(goalRead, threadId, state.values);
         const saved = state.values?.messages ?? [];
         if (over) {
@@ -1477,12 +1480,11 @@ export function useChat({
           unsaved.length > 0
             ? await client.runs.list(threadId)
             : [];
-        const writerId = state.metadata?.run_id ?? "";
         // It can be further back than the ten runs listed: all that a sub-agent
         // asks for is in the state of the run that called it.
         const writer: ListedRun | undefined =
           runs.find(({ run_id }) => run_id === writerId) ??
-          (paused && writerId
+          (paused && state.metadata?.run_id
             ? await client.runs.get(threadId, writerId).catch((error) => {
                 if (getHttpStatus(error) === 404) return undefined;
                 throw error;
@@ -1527,7 +1529,7 @@ export function useChat({
             .map(({ run_id, status }) => ({ run_id, status })),
         ];
         const statuses = new Set(turn.map(({ status }) => status));
-        if (last && !queued) {
+        if (!queued) {
           // Once this page streamed none of those, what waits is no longer ours
           // to hide. A run at work may not have replaced the state yet.
           const replaced = !running || writer === running;
@@ -1960,7 +1962,10 @@ export function useChat({
     // calls: the run was stopped, or the server confirmed the thread is not
     // busy with no approval pending. Drives "stopped" instead of a spinner.
     runSettled: !!threadId && !stream.isLoading && settled,
-    isThreadLoading: stream.isThreadLoading,
+    // The SDK loads a new chat's history once a run in it has ended well: what
+    // is on the page stays there meanwhile. In an opened chat, nothing can be
+    // sent before its history is in.
+    isThreadLoading: stream.isThreadLoading && sentIn?.threadId !== threadId,
     /** The graph the open thread runs on. */
     threadGraph,
 

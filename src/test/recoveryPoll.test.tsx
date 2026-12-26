@@ -72,6 +72,7 @@ const pendingApproval = {
 function seedPausedThread() {
   const client = getActiveMockClient();
   client.setThreadState("t-1", {
+    metadata: { run_id: "run-1" },
     next: ["tools"],
     tasks: [{ interrupts: [pendingApproval] }],
     values: { messages: serverMessages },
@@ -93,6 +94,14 @@ describe("recovery poll", () => {
     vi.useRealTimers();
     clearMockStreamStore();
     clearMockClient();
+  });
+
+  it("still loads a thread whose state came before its history", async () => {
+    stream.setThreadLoading(true);
+    const { result } = renderChat({ connected: true });
+    await waitFor(() => expect(result.current.messages).toHaveLength(2));
+    // The history may name its project, which the links in it need.
+    expect(result.current.isThreadLoading).toBe(true);
   });
 
   it("keeps a goal drafter's messages out of the chat while the review waits", async () => {

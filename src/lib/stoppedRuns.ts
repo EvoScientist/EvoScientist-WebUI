@@ -9,7 +9,8 @@ const MAX_RUNS = 1000;
 
 /** A run, known by its id and by what it was sent. */
 export interface RunRef {
-  /** Unknown until the server has named the run. */
+  /** Unknown until the server has named the run. A terminal's turn has none: it
+   *  goes by the time of its state. */
   id?: string;
   /** The id of a message, a goal, or the approval that an answer is for. */
   sent?: string;
