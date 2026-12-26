@@ -10,6 +10,7 @@
  *     "Reading memory" / "Updating memory".
  *   - read_file on a `/skills/<name>/...` path → "Skill: <name>".
  *   - think_tool → "Reflection".
+ *   - call_tool → the MCP tool it runs.
  *   - the tool-selector's internal ToolSelectionResponse → "Adaptive tool
  *     selection".
  */
@@ -45,6 +46,13 @@ function asArgsObject(args: unknown): Record<string, unknown> {
   return {};
 }
 
+/** The MCP tool that a `call_tool({ name, arguments })` call runs, else `name`.
+ *  Only a streamed or a refused call looks so: the core saves the tool's name. */
+export function calledToolName(name: string, args: unknown): string {
+  const called = name === "call_tool" && asArgsObject(args).name;
+  return typeof called === "string" && called.trim() ? called : name;
+}
+
 export function formatToolLabel(name: string, args?: unknown): string {
   if (!name) return "Unknown Tool";
 
@@ -71,6 +79,5 @@ export function formatToolLabel(name: string, args?: unknown): string {
     }
   }
 
-  // Everything else keeps its raw tool name.
-  return name;
+  return calledToolName(name, args);
 }

@@ -63,7 +63,20 @@ describe("formatToolLabel", () => {
     expect(formatToolLabel("read_file", '{"path": "/memori')).toBe("read_file");
   });
 
+  it.each([
+    [{ name: "find_papers", arguments: { query: "x" } }, "find_papers"],
+    ['{"name": "find_papers"}', "find_papers"],
+    [{}, "call_tool"],
+    [{ name: " " }, "call_tool"],
+    [{ name: 5 }, "call_tool"],
+  ])("names the tool that call_tool(%j) runs, once known", (args, label) => {
+    expect(formatToolLabel("call_tool", args)).toBe(label);
+  });
+
   it("falls through to the raw name for any other tool", () => {
     expect(formatToolLabel("execute", { command: "ls" })).toBe("execute");
+    expect(formatToolLabel("skill_manager", { name: "pdf" })).toBe(
+      "skill_manager"
+    );
   });
 });

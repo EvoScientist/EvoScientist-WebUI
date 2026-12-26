@@ -120,6 +120,15 @@ describe("ActionGroup header", () => {
     expect(container.textContent).toContain("write_file");
   });
 
+  it("names the tool a call_tool call runs", () => {
+    const item = makeItem("m1", ["call_tool"]);
+    item.toolCalls[0].args = { name: "find_papers", arguments: {} };
+    render(
+      <ActionGroup {...defaultProps({ items: [item], isStreaming: true })} />
+    );
+    expect(screen.getByText("1 action running — find_papers")).toBeDefined();
+  });
+
   it("says 'running' during isStreaming and 'last' when settled", () => {
     const streaming = render(
       <ActionGroup {...defaultProps({ isStreaming: true })} />
