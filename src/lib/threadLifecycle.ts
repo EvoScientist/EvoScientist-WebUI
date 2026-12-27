@@ -1,4 +1,4 @@
-import { getHttpStatus } from "@/lib/streamError";
+import { abortError, getHttpStatus } from "@/lib/streamError";
 
 export interface RunCancelClient {
   runs: {
@@ -87,6 +87,6 @@ export async function stopChatRuns(
     return await Promise.race([stopped, deadline]);
   } finally {
     clearTimeout(timer!);
-    check.abort();
+    check.abort(abortError());
   }
 }

@@ -26,6 +26,11 @@ describe("stopChatRuns", () => {
         await vi.advanceTimersByTimeAsync(3000);
         expect(await stopped).toBe(false);
         expect(client.runs.cancel.mock.calls).toEqual([["t1", "mine"]]);
+        expect(client.runs.get).toHaveBeenLastCalledWith("t1", "mine", {
+          signal: expect.objectContaining({
+            reason: expect.objectContaining({ message: "AbortError" }),
+          }),
+        });
       } finally {
         vi.useRealTimers();
       }

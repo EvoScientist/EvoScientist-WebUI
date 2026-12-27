@@ -70,6 +70,7 @@ import { useProjects } from "@/providers/ProjectsProvider";
 import { usableProjectKey } from "@/lib/projects";
 import { retryWithBackoff } from "@/lib/retry";
 import {
+  abortError,
   assistantIsMissing,
   formatStreamError,
   getHttpStatus,
@@ -221,6 +222,8 @@ type StreamedRun = RunRef & {
   text?: string;
   /** Whether Stop was pressed here since it was sent. */
   stopped?: boolean;
+  /** Whether the server refused the submission before it had a run id. */
+  refused?: boolean;
 };
 
 const isOneOf = (
@@ -230,11 +233,6 @@ const isOneOf = (
   const sent = sentId(kwargs);
   return runs.some((run) => run.id === run_id || (sent && run.sent === sent));
 };
-
-/** An abort, as the SDK knows it. Thrown by one of its callbacks, it ends the
- *  run there: its name says that nothing failed. As the reason to give a read
- *  up, its message keeps the SDK from making the read four more times. */
-const abortError = () => new DOMException("AbortError", "AbortError");
 
 /** The stopped runs whose message isn't among those `saved` in the thread.
  *  Also forgets the text of every run whose message is. */
@@ -595,7 +593,8 @@ export function useChat({
       const pending =
         !run_id && streamed[0]
           ? setTimeout(() => {
-              if (!streamed[0]?.id) warn();
+              const [latest] = streamed;
+              if (!latest.id && !latest.refused) warn();
             }, STOP_TIMEOUT_MS)
           : undefined;
       void stopChatRuns(client, thread_id, run_id, (run) =>
@@ -722,6 +721,10 @@ export function useChat({
     // model provider returned a quota error.
     onFinish: () => onHistoryRevalidate?.(),
     onError: (error, run) => {
+      // A Stop timer can outlive this chat. A lost connection, unlike an
+      // HTTP refusal, leaves it uncertain whether the server made a run.
+      const [latest] = streamedRunsRef.current;
+      if (latest && !latest.id && getHttpStatus(error)) latest.refused = true;
       const stopped = isStoppedRunError(error);
       // Also for a chat that was left: it would join the run when opened
       // again, and be told once more that it was stopped.

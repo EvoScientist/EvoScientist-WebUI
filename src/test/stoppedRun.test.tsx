@@ -433,6 +433,27 @@ describe("a stopped run", () => {
       );
     });
 
+    it.each([
+      [
+        "it takes a moment to stop",
+        ({ runs }: FakeClient) =>
+          runs.get.mockResolvedValueOnce({ status: "running" }),
+      ],
+      [
+        "it is over already",
+        ({ runs }: FakeClient) => runs.cancel.mockRejectedValue(refusal(404)),
+      ],
+    ])("doesn't warn if %s", async (_when, answer) => {
+      const client = endless();
+      answer(client);
+      const chat = await start(client);
+      await waitFor(() => expect(chat.result.current.isLoading).toBe(true));
+      vi.useFakeTimers();
+      act(() => chat.result.current.abortRun());
+      await advance(5000);
+      expect(toast.warning).not.toHaveBeenCalled();
+    });
+
     it("leaves no approval behind", async () => {
       const { client, chat } = await stopWith({
         run_id: RUN,
@@ -467,6 +488,34 @@ describe("a stopped run", () => {
       expect(toast.warning).toHaveBeenCalledTimes(1);
       await answer();
       expect(client.runs.cancel).toHaveBeenCalledWith(THREAD, RUN);
+    });
+
+    it.each([
+      ["doesn't warn if it is named", named, 0],
+      ["doesn't warn if it is refused", refused, 0],
+      ["warns if the connection breaks", lost, 1],
+    ])("%s within three seconds", async (_what, end, warnings) => {
+      const client = endless();
+      const sent = slowly(client);
+      const { result } = await send(client);
+      vi.useFakeTimers();
+      act(() => result.current.abortRun());
+      await advance(1000);
+      await end(sent);
+      await advance(5000);
+      expect(toast.warning).toHaveBeenCalledTimes(warnings);
+    });
+
+    it("doesn't warn if the server refuses the message after leaving the chat", async () => {
+      const client = endless();
+      const sent = slowly(client);
+      const { result, unmount } = await send(client);
+      vi.useFakeTimers();
+      act(() => result.current.abortRun());
+      unmount();
+      await refused(sent);
+      await advance(5000);
+      expect(toast.warning).not.toHaveBeenCalled();
     });
 
     /** A new chat's first message, while the server makes its thread. */
