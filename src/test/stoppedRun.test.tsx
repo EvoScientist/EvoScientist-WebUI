@@ -158,6 +158,7 @@ function fakeClient(
           play(options?.signal)
       ),
       cancel: vi.fn(async (_thread: string, _run: string) => {}),
+      get: vi.fn(async () => ({ status: "interrupted" })),
       list: vi.fn(listing(waiting ? [waiting.run] : [])),
     },
   };
@@ -226,6 +227,7 @@ describe("a stopped run", () => {
     active.thread = THREAD;
     sessionStorage.clear();
     vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.warning).mockClear();
     revalidate.mockClear();
     // A browser's is an `Error`, which the SDK asks of an abort. jsdom's isn't.
     vi.stubGlobal("DOMException", AbortSignal.abort().reason.constructor);
@@ -417,6 +419,20 @@ describe("a stopped run", () => {
       return { client, chat };
     };
 
+    it("warns when the server cannot confirm Stop", async () => {
+      const client = endless();
+      client.runs.get.mockRejectedValue(new Error("connection lost"));
+      const chat = await start(client);
+      await waitFor(() => expect(chat.result.current.isLoading).toBe(true));
+      act(() => chat.result.current.abortRun());
+      await waitFor(() =>
+        expect(toast.warning).toHaveBeenCalledWith(
+          expect.stringContaining("may still be running"),
+          expect.anything()
+        )
+      );
+    });
+
     it("leaves no approval behind", async () => {
       const { client, chat } = await stopWith({
         run_id: RUN,
@@ -441,6 +457,18 @@ describe("a stopped run", () => {
   });
 
   describe("by Stop, before the server has named it", () => {
+    it("warns if a submitted run still has no id after the deadline", async () => {
+      const client = endless();
+      const { answer } = slowly(client);
+      const { result } = await send(client);
+      vi.useFakeTimers();
+      act(() => result.current.abortRun());
+      await advance(3000);
+      expect(toast.warning).toHaveBeenCalledTimes(1);
+      await answer();
+      expect(client.runs.cancel).toHaveBeenCalledWith(THREAD, RUN);
+    });
+
     /** A new chat's first message, while the server makes its thread. */
     const sendInNewChat = async (client: FakeClient) => {
       active.thread = null;

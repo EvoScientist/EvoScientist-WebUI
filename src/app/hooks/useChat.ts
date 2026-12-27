@@ -88,7 +88,7 @@ import {
   runFolderIn,
   type ThreadFolders,
 } from "@/lib/threadBinding";
-import { cancelActiveRuns } from "@/lib/threadLifecycle";
+import { stopChatRuns, STOP_TIMEOUT_MS } from "@/lib/threadLifecycle";
 import { noteStoppedRuns, stoppedRuns, type RunRef } from "@/lib/stoppedRuns";
 
 export type StateType = {
@@ -584,15 +584,28 @@ export function useChat({
     (thread_id: string, run_id?: string) => {
       // The next message may be sent before the server has listed these.
       const streamed = streamedRunsRef.current;
-      if (run_id) {
-        forgetStreamedRun({ thread_id, run_id });
-        void client.runs.cancel(thread_id, run_id).catch(() => {});
-      }
-      void cancelActiveRuns(
-        client,
-        thread_id,
-        (run) => run.run_id !== run_id && isOneOf(streamed, run)
-      );
+      if (run_id) forgetStreamedRun({ thread_id, run_id });
+      const warn = () =>
+        toast.warning(
+          "Stop requested, but the server has not confirmed it. The run may still be running.",
+          { id: `unconfirmed-stop:${thread_id}`, duration: 10000 }
+        );
+      // A pending submission can outlive the active-runs lookup. onCreated
+      // supplies the id in this same array and sends its own stop then.
+      const pending =
+        !run_id && streamed[0]
+          ? setTimeout(() => {
+              if (!streamed[0]?.id) warn();
+            }, STOP_TIMEOUT_MS)
+          : undefined;
+      void stopChatRuns(client, thread_id, run_id, (run) =>
+        isOneOf(streamed, run)
+      ).then((confirmed) => {
+        if (!confirmed) {
+          clearTimeout(pending);
+          warn();
+        }
+      });
     },
     [client]
   );
