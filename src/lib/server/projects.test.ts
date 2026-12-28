@@ -357,6 +357,27 @@ describe("the file routes", () => {
     }
   );
 
+  it("saves a file whose name already fills the 255-character limit", async () => {
+    registry([{ workspace_dir: projA }]);
+    const name = "a".repeat(252) + ".md";
+    const folder = join(projA, "papers");
+    mkdirSync(folder);
+    writeFileSync(join(folder, name), "original");
+
+    const res = await WRITE_FILE(
+      call(
+        "PUT",
+        "/api/workspace/file",
+        { path: `papers/${name}` },
+        JSON.stringify({ content: "edited" })
+      )
+    );
+
+    expect(res.status).toBe(200);
+    expect(readFileSync(join(folder, name), "utf8")).toBe("edited");
+    expect(readdirSync(folder)).toEqual([name]);
+  });
+
   it("refuse an upload before reading its body", async () => {
     registry([]);
     const request = call("POST", "/api/workspace/upload", {}, files());
