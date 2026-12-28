@@ -228,6 +228,7 @@ describe("a stopped run", () => {
     sessionStorage.clear();
     vi.mocked(toast.error).mockClear();
     vi.mocked(toast.warning).mockClear();
+    vi.mocked(toast.dismiss).mockClear();
     revalidate.mockClear();
     // A browser's is an `Error`, which the SDK asks of an abort. jsdom's isn't.
     vi.stubGlobal("DOMException", AbortSignal.abort().reason.constructor);
@@ -478,21 +479,35 @@ describe("a stopped run", () => {
   });
 
   describe("by Stop, before the server has named it", () => {
-    it("warns if a submitted run still has no id after the deadline", async () => {
+    it("dismisses the warning only after the server confirms Stop by id", async () => {
       const client = endless();
+      client.runs.get.mockResolvedValueOnce({ status: "running" });
       const { answer } = slowly(client);
       const { result } = await send(client);
       vi.useFakeTimers();
       act(() => result.current.abortRun());
       await advance(3000);
       expect(toast.warning).toHaveBeenCalledTimes(1);
+      const id = `unconfirmed-stop:${THREAD}`;
+      expect(toast.warning).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ id })
+      );
       await answer();
       expect(client.runs.cancel).toHaveBeenCalledWith(THREAD, RUN);
+      expect(toast.dismiss).not.toHaveBeenCalled();
+      await advance(500);
+      expect(toast.dismiss).toHaveBeenCalledWith(id);
     });
 
     it.each([
       ["doesn't warn if it is named", named, 0],
       ["doesn't warn if it is refused", refused, 0],
+      [
+        "warns if a proxy returns 502",
+        (sent: Sent) => sent.fail(refusal(502)),
+        1,
+      ],
       ["warns if the connection breaks", lost, 1],
     ])("%s within three seconds", async (_what, end, warnings) => {
       const client = endless();

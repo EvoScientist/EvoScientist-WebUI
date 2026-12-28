@@ -583,10 +583,11 @@ export function useChat({
       // The next message may be sent before the server has listed these.
       const streamed = streamedRunsRef.current;
       if (run_id) forgetStreamedRun({ thread_id, run_id });
+      const warningId = `unconfirmed-stop:${thread_id}`;
       const warn = () =>
         toast.warning(
           "Stop requested, but the server has not confirmed it. The run may still be running.",
-          { id: `unconfirmed-stop:${thread_id}`, duration: 10000 }
+          { id: warningId, duration: 10000 }
         );
       // A pending submission can outlive the active-runs lookup. onCreated
       // supplies the id in this same array and sends its own stop then.
@@ -603,6 +604,9 @@ export function useChat({
         if (!confirmed) {
           clearTimeout(pending);
           warn();
+        } else if (run_id) {
+          // Stop may have warned before the id arrived.
+          toast.dismiss(warningId);
         }
       });
     },
@@ -721,10 +725,13 @@ export function useChat({
     // model provider returned a quota error.
     onFinish: () => onHistoryRevalidate?.(),
     onError: (error, run) => {
-      // A Stop timer can outlive this chat. A lost connection, unlike an
-      // HTTP refusal, leaves it uncertain whether the server made a run.
+      // A Stop timer can outlive this chat. A lost connection or a 5xx
+      // leaves it uncertain whether the server made a run.
       const [latest] = streamedRunsRef.current;
-      if (latest && !latest.id && getHttpStatus(error)) latest.refused = true;
+      const status = getHttpStatus(error);
+      if (latest && !latest.id && status && status >= 400 && status < 500) {
+        latest.refused = true;
+      }
       const stopped = isStoppedRunError(error);
       // Also for a chat that was left: it would join the run when opened
       // again, and be told once more that it was stopped.

@@ -43,7 +43,13 @@ vi.mock("nuqs", async () => {
 });
 
 vi.mock("sonner", () => ({
-  toast: { error: vi.fn(), success: vi.fn(), info: vi.fn(), warning: vi.fn() },
+  toast: {
+    error: vi.fn(),
+    success: vi.fn(),
+    info: vi.fn(),
+    warning: vi.fn(),
+    dismiss: vi.fn(),
+  },
 }));
 
 import { renderChat, type ChatContextValue } from "@/test/renderChat";
