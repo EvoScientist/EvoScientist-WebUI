@@ -683,7 +683,7 @@ describe("the Setup form", () => {
     ).toBe(true);
   });
 
-  describe("an endpoint whose key is saved", () => {
+  describe("a custom endpoint", () => {
     const CUSTOM = {
       label: "OpenAI-compatible",
       key_field: "custom_openai_api_key",
@@ -693,7 +693,10 @@ describe("the Setup form", () => {
       has_check: true,
       lists_models: true,
     };
-    const custom = (sources: Record<string, unknown> = {}) =>
+    const custom = (
+      sources: Record<string, unknown> = {},
+      key: unknown = { set: true, hint: "…wxyz" }
+    ) =>
       settings({
         providers: { ...PROVIDERS, "custom-openai": CUSTOM },
         sources,
@@ -701,7 +704,7 @@ describe("the Setup form", () => {
           ...settings().settings,
           provider: "custom-openai",
           model: "my-model",
-          custom_openai_api_key: { set: true, hint: "…wxyz" },
+          custom_openai_api_key: key,
           custom_openai_base_url: "http://a.example/v1",
         },
       });
@@ -738,6 +741,51 @@ describe("the Setup form", () => {
       await screen.findByLabelText("OpenAI-compatible base URL");
       expect(baseUrl().disabled).toBe(true);
       expect(screen.getByText(/Its API key is set by/)).toBeTruthy();
+    });
+
+    const testKey = () =>
+      fireEvent.click(screen.getAllByRole("button", { name: "Test key" })[0]);
+
+    it.each([
+      ["valid", "The server answers."],
+      ["inconclusive", "The server could not be checked; you can still save."],
+      ["empty", "There is no key to check."],
+    ])("says what a check without a key found: %s", async (status, words) => {
+      server.settings = custom({}, { set: false });
+      server.testKey.mockImplementationOnce(() =>
+        json({ ok: null, status, message: "Why." })
+      );
+      renderView();
+      await screen.findByLabelText("OpenAI-compatible API key");
+      testKey();
+      expect(await screen.findByText(`${words} Why.`)).toBeTruthy();
+    });
+
+    it.each([
+      ["saved", {}, { set: true, hint: "…wxyz" }],
+      [
+        "set elsewhere",
+        { custom_openai_api_key: { source: "env", shadowed: true } },
+        { set: false },
+      ],
+    ])("reports a key that is %s as a key", async (_where, sources, key) => {
+      server.settings = custom(sources, key);
+      renderView();
+      await screen.findByLabelText("OpenAI-compatible API key");
+      testKey();
+      expect(await screen.findByText(/The key works/)).toBeTruthy();
+    });
+
+    it("keeps what a check found when a key is saved elsewhere", async () => {
+      server.settings = custom({}, { set: false });
+      renderView();
+      await screen.findByLabelText("OpenAI-compatible API key");
+      testKey();
+      await screen.findByText(/The server answers/);
+      server.settings = custom();
+      fireEvent.click(screen.getByRole("button", { name: "Reload" }));
+      await screen.findByText("Saved: …wxyz");
+      expect(screen.getByText(/The server answers/)).toBeTruthy();
     });
 
     it("tests a new address only with a key typed for it", async () => {
