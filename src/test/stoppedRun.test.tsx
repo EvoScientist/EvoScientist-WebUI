@@ -158,6 +158,7 @@ function fakeClient(
           play(options?.signal)
       ),
       cancel: vi.fn(async (_thread: string, _run: string) => {}),
+      get: vi.fn(async () => ({ status: "interrupted" })),
       list: vi.fn(listing(waiting ? [waiting.run] : [])),
     },
   };
@@ -226,6 +227,8 @@ describe("a stopped run", () => {
     active.thread = THREAD;
     sessionStorage.clear();
     vi.mocked(toast.error).mockClear();
+    vi.mocked(toast.warning).mockClear();
+    vi.mocked(toast.dismiss).mockClear();
     revalidate.mockClear();
     // A browser's is an `Error`, which the SDK asks of an abort. jsdom's isn't.
     vi.stubGlobal("DOMException", AbortSignal.abort().reason.constructor);
@@ -417,6 +420,41 @@ describe("a stopped run", () => {
       return { client, chat };
     };
 
+    it("warns when the server cannot confirm Stop", async () => {
+      const client = endless();
+      client.runs.get.mockRejectedValue(new Error("connection lost"));
+      const chat = await start(client);
+      await waitFor(() => expect(chat.result.current.isLoading).toBe(true));
+      act(() => chat.result.current.abortRun());
+      await waitFor(() =>
+        expect(toast.warning).toHaveBeenCalledWith(
+          expect.stringContaining("may still be running"),
+          expect.anything()
+        )
+      );
+    });
+
+    it.each([
+      [
+        "it takes a moment to stop",
+        ({ runs }: FakeClient) =>
+          runs.get.mockResolvedValueOnce({ status: "running" }),
+      ],
+      [
+        "it is over already",
+        ({ runs }: FakeClient) => runs.cancel.mockRejectedValue(refusal(404)),
+      ],
+    ])("doesn't warn if %s", async (_when, answer) => {
+      const client = endless();
+      answer(client);
+      const chat = await start(client);
+      await waitFor(() => expect(chat.result.current.isLoading).toBe(true));
+      vi.useFakeTimers();
+      act(() => chat.result.current.abortRun());
+      await advance(5000);
+      expect(toast.warning).not.toHaveBeenCalled();
+    });
+
     it("leaves no approval behind", async () => {
       const { client, chat } = await stopWith({
         run_id: RUN,
@@ -441,6 +479,60 @@ describe("a stopped run", () => {
   });
 
   describe("by Stop, before the server has named it", () => {
+    it("dismisses the warning only after the server confirms Stop by id", async () => {
+      const client = endless();
+      client.runs.get.mockResolvedValueOnce({ status: "running" });
+      const { answer } = slowly(client);
+      const { result } = await send(client);
+      vi.useFakeTimers();
+      act(() => result.current.abortRun());
+      await advance(3000);
+      expect(toast.warning).toHaveBeenCalledTimes(1);
+      const id = `unconfirmed-stop:${THREAD}`;
+      expect(toast.warning).toHaveBeenCalledWith(
+        expect.any(String),
+        expect.objectContaining({ id })
+      );
+      await answer();
+      expect(client.runs.cancel).toHaveBeenCalledWith(THREAD, RUN);
+      expect(toast.dismiss).not.toHaveBeenCalled();
+      await advance(500);
+      expect(toast.dismiss).toHaveBeenCalledWith(id);
+    });
+
+    it.each([
+      ["doesn't warn if it is named", named, 0],
+      ["doesn't warn if it is refused", refused, 0],
+      [
+        "warns if a proxy returns 502",
+        (sent: Sent) => sent.fail(refusal(502)),
+        1,
+      ],
+      ["warns if the connection breaks", lost, 1],
+    ])("%s within three seconds", async (_what, end, warnings) => {
+      const client = endless();
+      const sent = slowly(client);
+      const { result } = await send(client);
+      vi.useFakeTimers();
+      act(() => result.current.abortRun());
+      await advance(1000);
+      await end(sent);
+      await advance(5000);
+      expect(toast.warning).toHaveBeenCalledTimes(warnings);
+    });
+
+    it("doesn't warn if the server refuses the message after leaving the chat", async () => {
+      const client = endless();
+      const sent = slowly(client);
+      const { result, unmount } = await send(client);
+      vi.useFakeTimers();
+      act(() => result.current.abortRun());
+      unmount();
+      await refused(sent);
+      await advance(5000);
+      expect(toast.warning).not.toHaveBeenCalled();
+    });
+
     /** A new chat's first message, while the server makes its thread. */
     const sendInNewChat = async (client: FakeClient) => {
       active.thread = null;

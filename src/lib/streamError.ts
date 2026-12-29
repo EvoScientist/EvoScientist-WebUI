@@ -1,5 +1,10 @@
 import type { Client } from "@langchain/langgraph-sdk";
 
+/** An abort, as the SDK knows it. Thrown by one of its callbacks, it ends the
+ *  run there: its name says that nothing failed. As the reason to give a read
+ *  up, its message keeps the SDK from making the read four more times. */
+export const abortError = () => new DOMException("AbortError", "AbortError");
+
 /** The core's error for a run whose model its server can't build, usually for
  *  a key saved since the server started. */
 export function isUnbuiltModelError(error: unknown): boolean {

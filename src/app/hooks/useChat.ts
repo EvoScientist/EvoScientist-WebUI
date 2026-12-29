@@ -70,6 +70,7 @@ import { useProjects } from "@/providers/ProjectsProvider";
 import { usableProjectKey } from "@/lib/projects";
 import { retryWithBackoff } from "@/lib/retry";
 import {
+  abortError,
   assistantIsMissing,
   formatStreamError,
   getHttpStatus,
@@ -88,7 +89,7 @@ import {
   runFolderIn,
   type ThreadFolders,
 } from "@/lib/threadBinding";
-import { cancelActiveRuns } from "@/lib/threadLifecycle";
+import { stopChatRuns, STOP_TIMEOUT_MS } from "@/lib/threadLifecycle";
 import { noteStoppedRuns, stoppedRuns, type RunRef } from "@/lib/stoppedRuns";
 
 export type StateType = {
@@ -221,6 +222,8 @@ type StreamedRun = RunRef & {
   text?: string;
   /** Whether Stop was pressed here since it was sent. */
   stopped?: boolean;
+  /** Whether the server refused the submission before it had a run id. */
+  refused?: boolean;
 };
 
 const isOneOf = (
@@ -230,11 +233,6 @@ const isOneOf = (
   const sent = sentId(kwargs);
   return runs.some((run) => run.id === run_id || (sent && run.sent === sent));
 };
-
-/** An abort, as the SDK knows it. Thrown by one of its callbacks, it ends the
- *  run there: its name says that nothing failed. As the reason to give a read
- *  up, its message keeps the SDK from making the read four more times. */
-const abortError = () => new DOMException("AbortError", "AbortError");
 
 /** The stopped runs whose message isn't among those `saved` in the thread.
  *  Also forgets the text of every run whose message is. */
@@ -584,15 +582,33 @@ export function useChat({
     (thread_id: string, run_id?: string) => {
       // The next message may be sent before the server has listed these.
       const streamed = streamedRunsRef.current;
-      if (run_id) {
-        forgetStreamedRun({ thread_id, run_id });
-        void client.runs.cancel(thread_id, run_id).catch(() => {});
-      }
-      void cancelActiveRuns(
-        client,
-        thread_id,
-        (run) => run.run_id !== run_id && isOneOf(streamed, run)
-      );
+      if (run_id) forgetStreamedRun({ thread_id, run_id });
+      const warningId = `unconfirmed-stop:${thread_id}`;
+      const warn = () =>
+        toast.warning(
+          "Stop requested, but the server has not confirmed it. The run may still be running.",
+          { id: warningId, duration: 10000 }
+        );
+      // A pending submission can outlive the active-runs lookup. onCreated
+      // supplies the id in this same array and sends its own stop then.
+      const pending =
+        !run_id && streamed[0]
+          ? setTimeout(() => {
+              const [latest] = streamed;
+              if (!latest.id && !latest.refused) warn();
+            }, STOP_TIMEOUT_MS)
+          : undefined;
+      void stopChatRuns(client, thread_id, run_id, (run) =>
+        isOneOf(streamed, run)
+      ).then((confirmed) => {
+        if (!confirmed) {
+          clearTimeout(pending);
+          warn();
+        } else if (run_id) {
+          // Stop may have warned before the id arrived.
+          toast.dismiss(warningId);
+        }
+      });
     },
     [client]
   );
@@ -709,6 +725,13 @@ export function useChat({
     // model provider returned a quota error.
     onFinish: () => onHistoryRevalidate?.(),
     onError: (error, run) => {
+      // A Stop timer can outlive this chat. A lost connection or a 5xx
+      // leaves it uncertain whether the server made a run.
+      const [latest] = streamedRunsRef.current;
+      const status = getHttpStatus(error);
+      if (latest && !latest.id && status && status >= 400 && status < 500) {
+        latest.refused = true;
+      }
       const stopped = isStoppedRunError(error);
       // Also for a chat that was left: it would join the run when opened
       // again, and be told once more that it was stopped.

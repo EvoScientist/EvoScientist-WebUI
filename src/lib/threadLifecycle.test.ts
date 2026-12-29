@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from "vitest";
-import { cancelActiveRuns } from "@/lib/threadLifecycle";
+import { cancelActiveRuns, stopChatRuns } from "@/lib/threadLifecycle";
 
 function fakeClient(byStatus: Record<string, Array<{ run_id: string }>>) {
   return {
@@ -9,9 +9,49 @@ function fakeClient(byStatus: Record<string, Array<{ run_id: string }>>) {
           byStatus[options?.status ?? ""] ?? []
       ),
       cancel: vi.fn(async () => {}),
+      get: vi.fn(async () => ({ status: "interrupted" })),
     },
   };
 }
+
+describe("stopChatRuns", () => {
+  it.each(["pending", "running"])(
+    "waits at most three seconds for a %s run",
+    async (status) => {
+      vi.useFakeTimers();
+      try {
+        const client = fakeClient({ running: [{ run_id: "other" }] });
+        client.runs.get.mockResolvedValue({ status });
+        const stopped = stopChatRuns(client, "t1", "mine", () => false);
+        await vi.advanceTimersByTimeAsync(3000);
+        expect(await stopped).toBe(false);
+        expect(client.runs.cancel.mock.calls).toEqual([["t1", "mine"]]);
+        expect(client.runs.get).toHaveBeenLastCalledWith("t1", "mine", {
+          signal: expect.objectContaining({
+            reason: expect.objectContaining({ message: "AbortError" }),
+          }),
+        });
+      } finally {
+        vi.useRealTimers();
+      }
+    }
+  );
+
+  it("checks a matching run discovered before its ID arrived and ignores a newer turn", async () => {
+    const client = fakeClient({
+      running: [{ run_id: "mine" }, { run_id: "other" }],
+    });
+    expect(
+      await stopChatRuns(client, "t1", undefined, (r) => r.run_id === "mine")
+    ).toBe(true);
+    expect(client.runs.get).toHaveBeenCalledWith(
+      "t1",
+      "mine",
+      expect.anything()
+    );
+    expect(client.runs.get).toHaveBeenCalledTimes(1);
+  });
+});
 
 describe("cancelActiveRuns", () => {
   it("cancels every pending and running run", async () => {
