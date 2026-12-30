@@ -616,7 +616,8 @@ export async function writeWorkspaceFile(
   const st = await fs.stat(target);
   if (!st.isFile()) throw new Error("Only files can be edited.");
 
-  const tmp = `${target}.${randomUUID()}.tmp`;
+  // The target name may already be at the filesystem's length limit.
+  const tmp = join(dirname(target), `.${randomUUID()}.tmp`);
   try {
     await assertParentInside(workspaceDir, target);
     await fs.writeFile(tmp, content, {
