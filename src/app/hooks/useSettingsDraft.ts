@@ -32,6 +32,9 @@ export type SaveOutcome =
   | { ok: true; result: SaveResult }
   | { ok: false; fieldErrors: Record<string, string> };
 
+/** `keyless`: the check ran without a key, so it proves only a server. */
+type KeyCheck = KeyCheckResult & { keyless: boolean };
+
 export interface SettingsDraft {
   edits: Edits;
   /** Errors next to fields: the page's own checks, then the backend's. */
@@ -44,7 +47,7 @@ export interface SettingsDraft {
   /** The page's own checks refuse a save (see draftErrors). */
   blocked: boolean;
   /** Key checks by provider (or "tavily"), and which are running. */
-  checks: Record<string, KeyCheckResult | { error: string }>;
+  checks: Record<string, KeyCheck | { error: string }>;
   checking: Record<string, boolean>;
   setField: (field: string, value: string | null, secret: boolean) => void;
   discard: () => void;
@@ -265,6 +268,9 @@ export function useSettingsDraft(
       if (typeof key === "string" && key) request.key = key;
       const baseUrl = baseUrlField ? edits[baseUrlField] : null;
       if (typeof baseUrl === "string" && baseUrl) request.base_url = baseUrl;
+      const hasKey =
+        !!request.key ||
+        (!!keyField && !!payload && keyIsSet(payload, keyField));
       // A cleared address goes back to a default this page does not know,
       // so the check would still use the saved one.
       if (baseUrlField && edits[baseUrlField] === null) {
@@ -279,13 +285,7 @@ export function useSettingsDraft(
         return;
       }
       // EvoScientist tests a key it has only against the saved address.
-      if (
-        request.base_url &&
-        !request.key &&
-        keyField &&
-        payload &&
-        keyIsSet(payload, keyField)
-      ) {
+      if (request.base_url && !request.key && hasKey) {
         dropChecks([provider]);
         setChecks((c) => ({
           ...c,
@@ -306,9 +306,9 @@ export function useSettingsDraft(
           body: JSON.stringify(request),
         });
         const body: unknown = await res.json().catch(() => null);
-        let result: KeyCheckResult | { error: string };
+        let result: KeyCheck | { error: string };
         if (res.ok) {
-          result = body as KeyCheckResult;
+          result = { ...(body as KeyCheckResult), keyless: !hasKey };
         } else {
           const errors = (body as { errors?: Record<string, string> } | null)
             ?.errors;

@@ -314,16 +314,17 @@ const KEY_STATUS_TEXT: Record<KeyStatus, string> = {
   empty: "There is no key to check.",
 };
 
-// A provider without a key (Ollama) checks only that its server answers.
+// Without a key (Ollama, a custom endpoint that needs none) a check proves
+// only that the server answers.
 const CONNECTION_STATUS_TEXT: Record<KeyStatus, string> = {
   valid: "The server answers.",
   invalid: "The server refused the connection.",
-  inconclusive: "The server could not be reached; you can still save.",
+  inconclusive: "The server could not be checked; you can still save.",
   unavailable: "There is no check for this server; you can still save.",
-  empty: "There is nothing to check.",
+  empty: "There is no key to check.",
 };
 
-/** The words for a check's `status`, for a key or a keyless server. */
+/** The words for a check's `status`, with a key or without one. */
 export function keyStatusText(status: KeyStatus, keyless: boolean): string {
   return (keyless ? CONNECTION_STATUS_TEXT : KEY_STATUS_TEXT)[status];
 }
