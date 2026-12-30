@@ -15,7 +15,12 @@ const nextConfig: NextConfig = {
   // an app that was used once as modified. In the npm package it is the
   // install folder. The cache is small (the page shells, 50 MB at most) and
   // is filled again from the prerendered files after a start.
-  experimental: { isrFlushToDisk: false },
+  //
+  // `agentUpgrade` and `agentRules`: `next dev` writes no AGENTS.md into the
+  // checkout. The first also turns off Next's reminder about its security
+  // updates; `npm audit` and Next's advisories take its place.
+  experimental: { isrFlushToDisk: false, agentUpgrade: false },
+  agentRules: false,
   // `unoptimized` alone still traces sharp into the standalone output.
   // Routes that resolve dynamic paths trace the whole project root, which
   // includes the desktop app (and its packed build after `npm run pack`).
