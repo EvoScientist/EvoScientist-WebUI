@@ -118,7 +118,9 @@ export async function POST(request: NextRequest) {
         writtenPaths.push(resolve(workspaceDir, savedName));
         uploadedFiles.push({
           name: savedName,
-          path: `/${savedName}`,
+          // What the agent is told. In its sandbox a leading `/` is the disk's
+          // root; the `./` keeps a leading `~` or `-` part of the name.
+          path: `./${savedName}`,
           size: file.size,
         });
       }
