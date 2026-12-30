@@ -9,7 +9,7 @@ import {
   writeFileSync,
 } from "fs";
 import { tmpdir } from "os";
-import { join } from "path";
+import { join, resolve } from "path";
 import { NextRequest } from "next/server";
 import {
   localProjects,
@@ -376,6 +376,29 @@ describe("the file routes", () => {
     expect(res.status).toBe(200);
     expect(readFileSync(join(folder, name), "utf8")).toBe("edited");
     expect(readdirSync(folder)).toEqual([name]);
+  });
+
+  it("name an uploaded file by its path relative to the project", async () => {
+    registry([{ workspace_dir: projA }]);
+    const form = new FormData();
+    // The second is taken, the last two aren't plain names to a shell.
+    for (const name of ["new data.csv", "notes.md", "~draft.md", "-x.csv"]) {
+      form.append("files", new File(["new"], name));
+    }
+
+    const res = await UPLOAD(call("POST", "/api/workspace/upload", {}, form));
+
+    const body = (await res.json()) as { files: Array<{ path: string }> };
+    const paths = body.files.map((file) => file.path);
+    expect(paths).toEqual([
+      "./new data.csv",
+      "./notes (2).md",
+      "./~draft.md",
+      "./-x.csv",
+    ]);
+    for (const path of paths) {
+      expect(readFileSync(resolve(projA, path), "utf8")).toBe("new");
+    }
   });
 
   it("refuse an upload before reading its body", async () => {
