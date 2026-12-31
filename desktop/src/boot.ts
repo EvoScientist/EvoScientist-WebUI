@@ -888,6 +888,12 @@ export async function boot(
     });
   }
   for (const w of outcome.ready.warnings) deps.log.warn(`deploy warning: ${w}`);
+  // At every start, shown or not: the box shows each notice once.
+  const sandbox = outcome.ready.sandboxNotice;
+  if (sandbox)
+    deps.log.info(
+      `deploy sandbox notice ${sandbox.id}: ${sandbox.text.replace(/\n/g, " ")}`
+    );
   onState({ phase: "ready", ready: outcome.ready });
   return {
     ok: true,

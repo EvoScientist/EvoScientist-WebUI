@@ -83,6 +83,18 @@ export interface DeployReady {
   configDir: string;
   logFile: string;
   warnings: string[];
+  /** Why the workspace's commands run without a sandbox (`sandbox_notice`,
+   *  from the core with S06); null when they run in one, under
+   *  `dangerous_mode` (the reason is then in `warnings`), or from an older
+   *  core. */
+  sandboxNotice: SandboxNotice | null;
+}
+
+/** `ready.sandbox_notice`: shown once per `id`, which changes whenever
+ *  `text` does. */
+export interface SandboxNotice {
+  id: string;
+  text: string;
 }
 
 export interface DeployError {
@@ -98,6 +110,14 @@ export type DeployEvent =
   | DeployError
   | { event: "stopped" }
   | { event: "other"; raw: Json };
+
+/** `sandbox_notice` with a non-empty `id` and `text`, else null. */
+function sandboxNotice(v: unknown): SandboxNotice | null {
+  const o = obj(v);
+  const id = str(o.id);
+  const text = str(o.text);
+  return id && text ? { id, text } : null;
+}
 
 /** One `deploy --json` stdout line as an event, or null when it is not a protocol line. */
 export function parseDeployEvent(line: string): DeployEvent | null {
@@ -125,6 +145,7 @@ export function parseDeployEvent(line: string): DeployEvent | null {
         warnings: Array.isArray(v.warnings)
           ? v.warnings.filter((w): w is string => typeof w === "string")
           : [],
+        sandboxNotice: sandboxNotice(v.sandbox_notice),
       };
     }
     case "error":

@@ -78,7 +78,34 @@ describe("parseDeployEvent", () => {
       url: "http://127.0.0.1:6174",
       owned: true,
       warnings: ["w"],
+      sandboxNotice: null,
     });
+  });
+
+  it("reads ready's sandbox_notice; anything but an id and a text is null", () => {
+    const notice = (v: unknown) => {
+      const e = parseDeployEvent(
+        JSON.stringify({
+          protocol: 1,
+          event: "ready",
+          url: "http://127.0.0.1:6174",
+          owned: true,
+          warnings: ["w"],
+          ...(v === undefined ? {} : { sandbox_notice: v }),
+        })
+      );
+      return e?.event === "ready" ? e.sandboxNotice : "not ready";
+    };
+    expect(
+      notice({ id: "2cc3fe6397199be2", text: "Sandbox: off.\nFrom v0.5.0" })
+    ).toEqual({ id: "2cc3fe6397199be2", text: "Sandbox: off.\nFrom v0.5.0" });
+    expect(notice(undefined)).toBeNull();
+    expect(notice(null)).toBeNull();
+    expect(notice("Sandbox: off.")).toBeNull();
+    expect(notice(["2cc3", "Sandbox: off."])).toBeNull();
+    expect(notice({ text: "Sandbox: off." })).toBeNull();
+    expect(notice({ id: 7, text: "Sandbox: off." })).toBeNull();
+    expect(notice({ id: "2cc3", text: "" })).toBeNull();
   });
 
   it("reads an error with its detail", () => {

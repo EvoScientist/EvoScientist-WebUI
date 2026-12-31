@@ -39,6 +39,7 @@ const READY: DeployReady = {
   configDir: "/config",
   logFile: "/runtime/logs/langgraph_dev.log",
   warnings: [],
+  sandboxNotice: null,
 };
 const NO_WORK = {
   kind: "known" as const,
@@ -222,6 +223,8 @@ function harness(over: Partial<AppDeps> = {}) {
     writeUiRecord: () => {},
     writeCrashReport: vi.fn(() => "/runtime/desktop-crash.txt"),
     readStartConfig: () => ({ defaultWorkdir: null, port: 6174, mirror: null }),
+    shownSandboxNotice: () => null,
+    keepSandboxNotice: vi.fn(),
     locateEvoSci: async () => ({
       path: "C:\\bin\\EvoSci.exe",
       via: "uv-tool-bin",
@@ -887,6 +890,108 @@ describe("restart backend", () => {
     await h.app.restartBackend();
     expect(h.sessions).toHaveLength(2);
     expect(h.app.backendUrlFor("http://127.0.0.1:4718")).toBe(READY.url);
+  });
+});
+
+describe("sandbox notice (W05)", () => {
+  const NOTICE = { id: "2cc3", text: "Sandbox: off.\nFrom v0.5.0" };
+
+  /** A harness whose `deploy` sends `ready` and whose store keeps the last
+   *  shown id (or drops it, as a failed write does). */
+  function noticeHarness(
+    ready: Partial<DeployReady>,
+    opts: { kept?: string | null; writes?: boolean } = {}
+  ) {
+    let kept = opts.kept ?? null;
+    const keepSandboxNotice = vi.fn((id: string) => {
+      if (opts.writes !== false) kept = id;
+    });
+    const h = harness({
+      shownSandboxNotice: () => kept,
+      keepSandboxNotice,
+      startDeploy: () => {
+        const s = fakeSession({ ...READY, ...ready });
+        h.sessions.push(s);
+        return s;
+      },
+    });
+    return { ...h, keepSandboxNotice, kept: () => kept };
+  }
+
+  /** The start-up boxes opened, as `message` and `detail`. */
+  const startBoxes = (h: ReturnType<typeof harness>) =>
+    h.messageBox.mock.calls
+      .map(([o]) => ({ message: o.message, detail: o.detail }))
+      .filter((b) => /^EvoScientist (started|runs)/.test(b.message));
+
+  it("a new id: shown after the warnings in their box, and kept", async () => {
+    const h = noticeHarness({ warnings: ["w1"], sandboxNotice: NOTICE });
+    await h.app.launch();
+    expect(startBoxes(h)).toEqual([
+      {
+        message: "EvoScientist started with warnings.",
+        detail: "w1\n\nSandbox: off.\nFrom v0.5.0",
+      },
+    ]);
+    expect(h.kept()).toBe("2cc3");
+  });
+
+  it("a new id without warnings: a box of its own", async () => {
+    const h = noticeHarness({ sandboxNotice: NOTICE });
+    await h.app.launch();
+    expect(startBoxes(h)).toEqual([
+      {
+        message: "EvoScientist runs commands without a sandbox.",
+        detail: "Sandbox: off.\nFrom v0.5.0",
+      },
+    ]);
+  });
+
+  it("the kept id: only the warnings, and no box without them", async () => {
+    const withWarnings = noticeHarness(
+      { warnings: ["w1"], sandboxNotice: NOTICE },
+      { kept: "2cc3" }
+    );
+    await withWarnings.app.launch();
+    expect(startBoxes(withWarnings)).toEqual([
+      { message: "EvoScientist started with warnings.", detail: "w1" },
+    ]);
+    const without = noticeHarness({ sandboxNotice: NOTICE }, { kept: "2cc3" });
+    await without.app.launch();
+    expect(startBoxes(without)).toEqual([]);
+    expect(without.keepSandboxNotice).not.toHaveBeenCalled();
+  });
+
+  it("another id than the kept one: shown, and it replaces the kept one", async () => {
+    const h = noticeHarness({ sandboxNotice: NOTICE }, { kept: "older" });
+    await h.app.launch();
+    expect(startBoxes(h)).toHaveLength(1);
+    expect(h.kept()).toBe("2cc3");
+  });
+
+  it("no notice: the warnings box as before, and nothing kept", async () => {
+    const h = noticeHarness({ warnings: ["w1"] });
+    await h.app.launch();
+    expect(startBoxes(h)).toEqual([
+      { message: "EvoScientist started with warnings.", detail: "w1" },
+    ]);
+    expect(h.keepSandboxNotice).not.toHaveBeenCalled();
+  });
+
+  it("not shown again after Restart backend", async () => {
+    const h = noticeHarness({ sandboxNotice: NOTICE });
+    await h.app.launch();
+    await h.app.restartBackend();
+    expect(h.sessions).toHaveLength(2);
+    expect(startBoxes(h)).toHaveLength(1);
+  });
+
+  it("shown again when it could not be kept", async () => {
+    const h = noticeHarness({ sandboxNotice: NOTICE }, { writes: false });
+    await h.app.launch();
+    await h.app.restartBackend();
+    expect(h.sessions).toHaveLength(2);
+    expect(startBoxes(h)).toHaveLength(2);
   });
 });
 

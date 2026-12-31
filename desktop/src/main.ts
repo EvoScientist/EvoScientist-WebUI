@@ -171,6 +171,19 @@ function readKeptMirror(): boolean | null {
   }
 }
 
+/** The `id` of the last sandbox notice shown, kept in userData
+ *  (`sandbox-notice.json`). */
+function readShownSandboxNotice(): string | null {
+  try {
+    const v = JSON.parse(
+      readFileSync(userFile("sandbox-notice.json"), "utf8")
+    ) as { id?: unknown };
+    return typeof v.id === "string" ? v.id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** App updates from GitHub Releases: only an installed app updates itself,
  *  on Windows and on macOS. On macOS Electron's own updater installs what
  *  electron-updater downloaded. electron-updater's own lines go to
@@ -261,6 +274,14 @@ const desktop = createApp({
   writeUiRecord: (r) => writeUiRecord(uiRecord(), r),
   writeCrashReport,
   readStartConfig: () => readStartConfig(folders.configDir, process.env),
+  shownSandboxNotice: readShownSandboxNotice,
+  keepSandboxNotice: (id) => {
+    try {
+      writeFileSync(userFile("sandbox-notice.json"), JSON.stringify({ id }));
+    } catch (e) {
+      log.warn(`cannot keep the sandbox notice shown: ${e}`);
+    }
+  },
 
   locateEvoSci: () =>
     locateEvoSci({
