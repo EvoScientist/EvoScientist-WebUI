@@ -35,6 +35,7 @@ const READY = {
   configDir: "c",
   logFile: "l",
   warnings: ["drift"],
+  sandboxNotice: null,
 };
 
 function session(outcome: DeployOutcome): DeploySession {
@@ -170,6 +171,25 @@ describe("boot", () => {
     expect(startDeploy).toHaveBeenCalledWith(
       "C:\\bin\\EvoSci.exe",
       join("/docs", "EvoScientist")
+    );
+  });
+
+  it("logs the warnings and the sandbox notice with its id, on one line", async () => {
+    const lines: string[] = [];
+    const log = {
+      info: (m: string) => void lines.push(`INFO ${m}`),
+      warn: (m: string) => void lines.push(`WARN ${m}`),
+    };
+    const ready = {
+      ...READY,
+      sandboxNotice: { id: "2cc3", text: "Sandbox: off.\nFrom v0.5.0" },
+    };
+    await runBoot(
+      deps({ log, startDeploy: () => session({ kind: "ready", ready }) })
+    );
+    expect(lines).toContain("WARN deploy warning: drift");
+    expect(lines).toContain(
+      "INFO deploy sandbox notice 2cc3: Sandbox: off. From v0.5.0"
     );
   });
 

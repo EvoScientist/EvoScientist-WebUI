@@ -151,6 +151,12 @@ export interface AppDeps {
   writeUiRecord(record: UiRecord | null): void;
   writeCrashReport(dir: string, info: CrashInfo): string | null;
   readStartConfig(): StartConfig;
+  /** The `id` of the last `ready.sandbox_notice` shown (userData); null
+   *  when none was, or the file cannot be read. */
+  shownSandboxNotice(): string | null;
+  /** Keeps `id` as the last notice shown; a failed write is logged, and the
+   *  notice shows again at the next start. */
+  keepSandboxNotice(id: string): void;
 
   // Processes
   locateEvoSci(): Promise<Located | null>;
@@ -1032,12 +1038,22 @@ export function createApp(deps: AppDeps): App {
         return; // did-fail-load shows the native dialog
       }
     }
-    if (r.warnings.length > 0) {
+    // The sandbox notice shows once per `id`, after the warnings of every
+    // start; kept when the box opens, so a quit with it open counts.
+    const notice =
+      r.sandboxNotice && r.sandboxNotice.id !== deps.shownSandboxNotice()
+        ? r.sandboxNotice
+        : null;
+    if (r.warnings.length > 0 || notice) {
+      if (notice) deps.keepSandboxNotice(notice.id);
       void deps.messageBox({
         type: "warning",
         title: "EvoScientist",
-        message: "EvoScientist started with warnings.",
-        detail: r.warnings.join("\n\n"),
+        message:
+          r.warnings.length > 0
+            ? "EvoScientist started with warnings."
+            : "EvoScientist runs commands without a sandbox.",
+        detail: [...r.warnings, ...(notice ? [notice.text] : [])].join("\n\n"),
         buttons: ["OK"],
         noLink: true,
       });
